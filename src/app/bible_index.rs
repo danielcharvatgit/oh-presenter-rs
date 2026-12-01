@@ -2,6 +2,7 @@
 //! needed, only for the languages the user chose (asked at the first word search,
 //! changeable in Settings).
 
+use super::keynav::Following;
 use super::{App, Dialog};
 use crate::bible::{self, Bible, BibleMeta, SearchIndex};
 use crate::i18n::{t, tf};
@@ -27,11 +28,7 @@ enum Progress {
 
 impl App {
     /// Languages of the installed bibles with their bibles, in name order.
-    pub fn bible_languages(&mut self) -> Vec<(String, Vec<BibleMeta>)> {
-        if self.bible.bibles.iter().any(|b| b.language.is_empty()) && !self.bible.languages_filled {
-            bible::fill_missing_languages(&mut self.bible.bibles);
-            self.bible.languages_filled = true;
-        }
+    pub fn bible_languages(&self) -> Vec<(String, Vec<BibleMeta>)> {
         let mut out: Vec<(String, Vec<BibleMeta>)> = Vec::new();
         for b in &self.bible.bibles {
             match out.iter_mut().find(|(l, _)| *l == b.language) {
@@ -242,6 +239,17 @@ impl App {
     /// Settings → Bible: languages with a word search index, and each bible's language.
     pub fn settings_bible(&mut self, ui: &mut egui::Ui) {
         ui.heading(t("settings.bible"));
+        // the import of the Bible tab (also with no bible installed yet)
+        ui.horizontal_wrapped(|ui| {
+            if ui.button((super::plus_icon(), t("settings.bible_import"))).on_hover_text(t("import.bible_hint")).clicked() {
+                self.import_bible();
+            }
+            if let Some(status) = self.bible_import_status() {
+                ui.spinner();
+                ui.label(status);
+            }
+        });
+        ui.add_space(6.0);
         let languages = self.bible_languages();
         if languages.is_empty() {
             ui.weak(t("bible.no_bible"));
@@ -279,7 +287,9 @@ impl App {
                                 ui,
                                 |ui| {
                                     for l in bible::known_languages() {
-                                        if ui.selectable_label(b.language == l, bible::language_name(l)).clicked() && b.language != l {
+                                        if ui.selectable_label(b.language == l, bible::language_name(l)).following_focus().clicked()
+                                            && b.language != l
+                                        {
                                             relabel = Some((b.id.clone(), l.to_string()));
                                         }
                                     }

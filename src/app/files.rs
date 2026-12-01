@@ -101,6 +101,43 @@ pub enum Purpose {
     Background(super::backgrounds::BackgroundTarget),
 }
 
+/// Files chosen in a dialog, waiting to be opened / imported / saved: the work is done in the
+/// frame after the one that showed what is being done (it runs on the UI thread, so the
+/// window shows that status until it is finished).
+pub struct Job {
+    pub purpose: Purpose,
+    pub files: Vec<PathBuf>,
+    /// The status was drawn: the work runs in the next frame.
+    pub shown: bool,
+}
+
+impl Job {
+    /// What is being done with the files, for the waiting note ("Importing the bible kjv.xml…").
+    pub fn status(&self) -> String {
+        use crate::i18n::tf;
+        let name =
+            |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
+        let first = self.files.first().map(name).unwrap_or_default();
+        let file = match self.files.len() {
+            0 | 1 => first,
+            n => tf("file.busy_more", &[("file", &first), ("n", &(n - 1).to_string())]),
+        };
+        let key = match self.purpose {
+            Purpose::OpenService => "file.busy_open",
+            Purpose::SaveServiceAs { .. } | Purpose::Export { .. } | Purpose::ExportAllSongs => "file.busy_save",
+            Purpose::ImportBible => "file.busy_bible",
+            Purpose::Background(_) | Purpose::DesignerAddImage | Purpose::DesignerReplaceImage(_) => "file.busy_picture",
+            Purpose::ImportSongs
+            | Purpose::ImportDesigns
+            | Purpose::ImportImages
+            | Purpose::ImportVideos
+            | Purpose::ImportBackup
+            | Purpose::ImportLegacy => "file.busy_import",
+        };
+        tf(key, &[("file", &file)])
+    }
+}
+
 /// A dialog that is open right now.
 pub struct Pending {
     pub purpose: Purpose,

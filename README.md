@@ -4,17 +4,21 @@ A church presentation program for songs, bible passages, videos and designed sli
 in an output window on this computer and on other computers in the LAN. It is a Rust/[egui](https://github.com/emilk/egui)
 rewrite of [oh-presenter](../oh-presenter), licensed under [GPL-3.0-or-later](LICENSE).
 
-Current version: **0.3.0**
+![oh! Presenter – Service tab](docs/screenshot-service.png)
+
+Current version: **0.3.1**
 
 ## Install
 
 Download the file for your system from the **[Releases page](https://github.com/danielcharvatgit/oh-presenter-rs/releases)**:
 
-| System          | File                                    | Install                                          |
-| --------------- | --------------------------------------- | ------------------------------------------------ |
-| Windows 10 / 11 | `oh-presenter-rs-setup-<version>.exe`   | run it (no admin rights needed)                  |
-| Ubuntu / Debian | `oh-presenter-rs_<version>-1_amd64.deb` | `sudo apt install ./oh-presenter-rs_*.deb`       |
-| Any Linux       | `oh-presenter-rs.flatpak`               | `flatpak install --user oh-presenter-rs.flatpak` |
+| System          | File                                    | Install                                                |
+| --------------- | --------------------------------------- | ------------------------------------------------------ |
+| Windows 10 / 11 | `oh-presenter-rs-setup_v<version>.exe`  | run it (no admin rights needed)                        |
+| Ubuntu / Debian | `oh-presenter-rs_v<version>.deb`        | `sudo apt install ./oh-presenter-rs_v*.deb`            |
+| Any Linux       | `oh-presenter-rs_v<version>.flatpak`    | `flatpak install --user oh-presenter-rs_v*.flatpak`    |
+
+(`<version>` is the program's version, e.g. `oh-presenter-rs-setup_v0.3.1.exe`.)
 
 **To update**, install the new version the same way over the old one. On Flatpak, add `--reinstall`.
 Updating or uninstalling never deletes your songs, designs, bibles or settings.
@@ -35,10 +39,10 @@ sh build.sh
 
 | File in `dist/`                         | What it is                            |
 | --------------------------------------- | ------------------------------------- |
-| `oh-presenter-rs_<version>-1_amd64.deb` | Ubuntu / Debian package               |
-| `oh-presenter-rs.flatpak`               | Flatpak bundle                        |
-| `oh-presenter-rs.exe`                   | Windows program                       |
-| `oh-presenter-rs-setup-<version>.exe`   | Windows installer (includes ffmpeg)   |
+| `oh-presenter-rs_v<version>.deb`        | Ubuntu / Debian package               |
+| `oh-presenter-rs_v<version>.flatpak`    | Flatpak bundle                        |
+| `oh-presenter-rs_v<version>.exe`        | Windows program                       |
+| `oh-presenter-rs-setup_v<version>.exe`  | Windows installer (includes ffmpeg)   |
 
 The script only builds. It never installs the app. Before the first run, set up the tools once:
 
@@ -79,28 +83,74 @@ The Windows installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 * **Slide designer**: text, shapes and images (with adjustable opacity; transparent PNG/WebP stay transparent) on a
   1280×720 slide, with undo and redo.
 * **Pictures as an overlay**: a picture with transparent parts added to the service (➕ Image) gets a transparent
-  background. With Settings → *Advanced settings* → *Transparent output* (and *keep above all other windows*), the
+  background. With Settings → *Advanced* → *Transparent output* (and *keep above all other windows*), the
   output window shows what is behind it there, for example a trailer played full screen in another video player.
 * **Bible**: search by reference (`J 3,16-18`, `John 3:16`) or by words; word search can be limited to the Old or
-  New Testament and to one book. No bible text is included, so import one.
+  New Testament and to one book. No bible text is included, so import one (Bible tab › *Bible…*, or Settings ›
+  *Bible* › *Import bible…*).
 * **Bible passages in the service**: select one in the Service tab to get its controls: the translations of the chosen
   language, the languages shown on the output (several at once, one below the other), the verse shown now, the
   chapters and verses of the whole book, and the chapter's text in one language. A click on any verse shows it live
-  (a verse outside the passage does not change the item; ↓ / ↑ go on through the book).
+  (a verse outside the passage does not change the item; ↓ / ↑ go on through the book). The search above the verse
+  shown now (Ctrl+F) finds a reference or words in the item's translations without showing anything live.
+* **Songs in the service**: select one in the Service tab to see its parts as rows, one text field per column side
+  by side, with the *Add:* buttons of the Songs tab for new rows. The cells are read-only: a click selects one,
+  **Ctrl+E** (*Edit cell*) lets you type into it (Esc or Ctrl+E again: done), **Ctrl+Shift+C** (*Copy cell*) copies
+  its text. Editing needs the song saved in the library and without unsaved changes in the Songs tab; the library
+  song changes too. Its title, order and columns
+  are edited in the Songs tab. A click on a row's code selects its slide (double click: live); the item's own
+  background picture is shown softly blurred under its rows and columns (the texts stay readable). A new song has two columns, *Čeština* and *English*.
+  In live mode the selected cell follows the projected slide (↓ / ↑ move it with the projection), and a click on a
+  cell projects its row. Two rows with the same name (e.g. two *V1* rows of an imported song) are told apart: the
+  selected / live highlight and the selected cell go to the very row shown, and the row scrolls into view. A row added with the *Add:* buttons (or `song-item add=`) is selected and being edited at
+  once — type its text right away; in the Songs tab the new part's text field gets the keyboard.
+* **Slide keys in a song** (↓ ↑ → ← PgDn PgUp, Home / End, `next-slide` / `prev-slide` / `first-slide` /
+  `last-slide`): from cell to cell one by one, in the order the rows are shown — each part once (a chorus sung again
+  is not visited again), its `---` pages in turn; whatever a mark key jumped to, the next ↓ goes to the next row.
+  Home / End: the first / last cell.
+* **Context menu with the keyboard** (Service tab): **Shift+F10** or the keyboard's **Menu** key opens the menu of
+  the item focused in the list (else of the selected item), as a right click does; its first entry has the focus, so
+  ↑ ↓ Enter choose. Its entries have commands too (`move-up`, `move-down`, `edit-item`, `rename-item`,
+  `duplicate-item`, `remove-item`).
+* **Mark keys** (V, C, P, B, I, E, O): a part sung several times (C, C, C) is reached at its first time only;
+  differently numbered parts are gone through one after another (V → V1, V again → V2, … then V1 again), each at its
+  first slide. `song-item mark=V` does the same.
+* **Go to item N**: **J**, then the item's number (one or two digits): `J 3` = item 3 (at once when no item 30
+  exists), `J 1 2` = item 12, `J 1` Enter = item 1; Esc cancels. The item is selected and gets the keyboard focus.
+* **Typing in a bible item's lists** (Service tab): after a click into the Book, Chapter or Verse list, type a book's
+  first letters (`g` = Genesis, `g` again = Galatians, `t` = Titus) or a chapter / verse number quickly one digit
+  after another (`1 2` = 12). Esc or a click elsewhere ends it. With live mode off a clicked verse is only chosen
+  (Enter shows it); **Ctrl+D** pins the item's passage (or the verse chosen outside it) as in the Bible tab.
+  `bible-item book=Gal`, `bible-item 3 16` and `bible-item pin=true` do the same from the command line / MCP.
+* **Lists and menus follow the keyboard**: an entry of a drop-down list or menu (the Bible tab's *Browse:* lists and
+  its filter *All books*, the bible choice, the *Add song* / *Add design* menus, the bible item's search results and
+  lists — books, chapters, verses —, a song part's mark, the language and background lists in Settings, the File menu's lists) that gets the focus with Tab or the arrows is scrolled
+  into view (with the arrows too: a verse of a bible item reached with ↓ after Tab is scrolled to).
+* **Bible tab**: the word search's filters (*Search in:* testament and book, tinted frame) and the chapter browsing
+  (*Browse:*, plain frame) are each in their own frame. **Add whole Bible** (**Ctrl+Shift+Enter**,
+  `bible action=add-whole`) adds the whole bible to the service: an item titled *Whole Bible (abbreviation)* that opens
+  at the chapter browsed (or found) now; any book, chapter and verse of the bible is shown from its Book / Chapter /
+  Verse lists in the Service tab (it stores only that chapter, so the service file stays small).
+* **Slide keys stay in the item**: in a song or a bible item ↓ ↑ → ← PgDn PgUp move between its cells / verses only
+  and stop at its first and last one; **Ctrl+↓ / Ctrl+↑** go to the next / previous service item. Other items (text,
+  pictures, videos) still go on to the next item at their end.
 * **Background pictures**: for the whole service (under every text slide) and for one item (under its text, or under
-  its picture with transparency): the Service tab, or *Background picture…* in an item's menu. They are saved in the
-  `.ohsvc` file.
+  its picture with transparency): the Service tab, or *Background picture…* in an item's menu; the button shows a
+  small preview of the chosen picture. They are saved in the `.ohsvc` file.
 * **Text on the slides**: other languages of a song or bible are shown one below the other with an empty line between
-  them, the reference / song title right below the text in a smaller font. Settings → *Display* sets the text size,
+  them, the reference / song title right below the text in a smaller font. Settings → *Text slides* sets the text size,
   its position, the margin, where the additional info goes and which parts of a bible reference are shown. The bible
   reference and the song / text title are turned on and off separately (*Bible: show the reference*, *Songs and
-  texts: show the title*).
+  texts: show the title*; the bible reference is on and the title off by default since 0.3.1).
+* **Scroll bars** are always shown (narrow ones) wherever the content can be scrolled.
+* **Settings**: the sections are framed buttons on the left (General, Text slides, Alerts, Bible, Slide marks & keyboard
+  shortcuts, Advanced — with the network outputs and the clock); the data locations and *About* are always below.
 * **Keeps the computer awake** while the program runs (no sleep, no screen blanking or locking; Settings → *General*).
 * **Output window**: opens full screen on a second screen (projector), or press F5 to open it as a normal window. It
   stays above all other windows by default. The keyboard shortcuts also work while the output window has the keyboard.
   Leaving full screen on the projector from the output window itself (F11, Esc, double click) asks first; Esc
   answers *Cancel* there too, even when the output window has the keyboard.
-* **Desktop kept off the projector** (Settings → *Advanced settings*, on by default): while the output is full screen
+* **Desktop kept off the projector** (Settings → *Advanced*, on by default): while the output is full screen
   on another screen, the Super key does not open the overview / menu on GNOME / Ubuntu, Cinnamon and KDE Plasma
   (their setting is put back afterwards, also after a crash), and Win+Tab, Win+D, Win+M and Win+, are blocked on
   Windows. On every desktop (also Hyprland, X11 and Wayland) the output goes back to full screen when a key of the
@@ -110,12 +160,19 @@ The Windows installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 * **Import / export**: `.ohsvc`, OpenLP, OpenLyrics, ChordPro, plain text, Zefania / OSIS / OpenSong / plain-text bibles
   (a bible can also be exported as `.txt`), `.ohbackup` backups and files of the old oh-presenter.
 * **Languages**: Czech and English. To add another, use Settings → *Create translation template*.
-* **Keyboard**: every shortcut can be changed in Settings → *Keyboard shortcuts*. Ctrl+1 … Ctrl+5 switch the tabs
+* **Opening and importing files**: after a file is chosen, the waiting note and the status bar say what is being
+  done with it (*Importing the bible kjv.xml…*, *Opening …*, *Saving …*) until it is finished. A bible is imported in
+  the background, read part by part (*Importing the bible kjv.xml… 45 %*): the program keeps working meanwhile.
+* **Big files**: a file read whole into memory is checked first and refused when it is too big (songs, bibles and
+  designs over 256 MiB ≈ 268 MB, pictures over 64 MiB ≈ 67 MB). Videos and the media in services, designs and backups are copied part
+  by part, so their size does not matter.
+* **Keyboard**: every shortcut can be changed in Settings → *Slide marks & keyboard shortcuts*, where the fixed keys
+  are listed too. Ctrl+1 … Ctrl+5 switch the tabs
   (Service, Songs, Bible, Slide designer, Settings; since 0.3 Ctrl+3 is the Bible and Ctrl+4 the designer, the old
   default keys are changed). Alt+1 … Alt+7 choose the items of the top bar from left to right (Alt+1 File, Alt+2 Output, Alt+3 Service,
   Alt+4 Songs, Alt+5 Bible, Alt+6 Slide designer, Alt+7 Settings). Ctrl+Enter adds to the service what the open tab
   would add with its *Add to service* button (the open song or design, the selected bible verses, in the Service tab
-  the quick passage). Tab moves the keyboard focus forward and Shift+Tab back, both starting at the open tab. In the Service
+  the quick passage); Ctrl+Shift+Enter (Bible tab) adds the whole bible. Tab moves the keyboard focus forward and Shift+Tab back, both starting at the open tab. In the Service
   tab every key works wherever you clicked (except in a text field):
   `,` freezes the output (it keeps its picture while you change slides, also on Windows, where it was F8 before 0.2;
   an old F8 setting is changed to `,`), F2 renames the selected item, and Space plays / pauses the live video (or
@@ -158,13 +215,16 @@ Typed commands (one per line, `help` lists them all, `quit` ends): `next-slide`,
 `select-slide 2`, `go-live`, `blank on`, `freeze`, `playback-control pause`, `playback-control seek seconds=90`,
 `alert The owner of car 1AB 2345 is asked to come out`, `output windowed`, `bible search John 3:16`, `bible show`,
 `bible search testament=new book=John love`, `list-bible-books`, `bible-item language=cs show=on`, `bible-item 3 16`,
-`set-background service /path/picture.jpg`, `add-to-service tab=bible`,
-`list-items`, `status`, `set-setting language "cs"`, … On Windows, start it from a command prompt with
+`bible-item search="John 3:16"`, `song-item`, `song-item row=2 column=1 New text of the row`, `song-item add=C`,
+`song-item select=true row=2 column=1`, `song-item copy=true`, `song-item edit=true`, `song-item mark=V`,
+`bible-item book=Gal`, `bible-item pin=true`,
+`show-tab settings section=advanced`, `set-background service /path/picture.jpg`, `add-to-service tab=bible`,
+`import-bible /path/kjv.xml`, `list-items`, `status`, `set-setting language "cs"`, … On Windows, start it from a command prompt with
 `start /wait oh-presenter-rs --cli …` so the prompt does not read the same keys.
 
 ## MCP server (code agents)
 
-Settings → *Advanced settings* → *MCP server* (off by default) lets code agents on this computer control the program
+Settings → *Advanced* → *MCP server* (off by default) lets code agents on this computer control the program
 like its operator: every command of the command line is an MCP tool (all of the program except the slide designer).
 It listens on `http://127.0.0.1:7779/mcp` (the port can be changed) and refuses connections from web pages and other
 computers. For example, with Claude Code:

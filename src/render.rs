@@ -32,6 +32,9 @@ struct VideoView {
     failed: bool,
 }
 
+/// Added to a picture's name for its blurred copy in the cache.
+const BLURRED: &str = "#blurred";
+
 impl TextureCache {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir, map: HashMap::new(), video: None }
@@ -39,6 +42,7 @@ impl TextureCache {
 
     pub fn forget(&mut self, name: &str) {
         self.map.remove(name);
+        self.map.remove(&format!("{name}{BLURRED}"));
         // a video file that has just arrived (network outputs): try to play it again
         if let Some(v) = &mut self.video
             && v.media == name
@@ -54,25 +58,55 @@ impl TextureCache {
     }
 
     pub fn get(&mut self, ctx: &egui::Context, name: &str) -> Option<TextureHandle> {
-        if let Some(t) = self.map.get(name) {
+        self.load(ctx, name, false)
+    }
+
+    /// The picture `name` softly blurred (see [`blurred`]).
+    pub fn get_blurred(&mut self, ctx: &egui::Context, name: &str) -> Option<TextureHandle> {
+        self.load(ctx, name, true)
+    }
+
+    fn load(&mut self, ctx: &egui::Context, name: &str, blur: bool) -> Option<TextureHandle> {
+        let key = if blur { format!("{name}{BLURRED}") } else { name.to_string() };
+        if let Some(t) = self.map.get(&key) {
             return t.clone();
         }
         let path = self.dir.join(name);
         let tex = image::open(&path).ok().map(|img| {
             let max = ctx.input(|i| i.max_texture_side).min(4096) as u32;
-            let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
-            let rgba = img.to_rgba8();
+            let rgba = picture_pixels(&img, blur, max);
             let size = [rgba.width() as usize, rgba.height() as usize];
-            ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
+            ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
         });
         if tex.is_none() && !path.exists() {
             // may arrive later (network clients) — don't cache the miss
             return None;
         }
-        self.map.insert(name.to_string(), tex.clone());
+        self.map.insert(key, tex.clone());
         tex
     }
 }
+
+/// A softly blurred, small copy of a picture (drawn under texts that stay readable on it).
+pub fn blurred(img: &image::DynamicImage) -> image::RgbaImage {
+    let small = img.thumbnail(BLUR_SIDE, BLUR_SIDE).to_rgba8();
+    let sigma = (small.width().max(small.height()) as f32 / 40.0).max(1.5);
+    image::imageops::fast_blur(&small, sigma)
+}
+
+/// The pixels of a picture's texture: blurred, or at most `max` pixels on a side.
+fn picture_pixels(img: &image::DynamicImage, blur: bool, max: u32) -> image::RgbaImage {
+    if blur {
+        blurred(img)
+    } else if img.width() > max || img.height() > max {
+        img.thumbnail(max, max).to_rgba8()
+    } else {
+        img.to_rgba8()
+    }
+}
+
+/// Longest side of a blurred picture (a bigger one would only be blurred more slowly).
+const BLUR_SIDE: u32 = 320;
 
 /// Largest 16:9 rect that fits into `outer`, centered.
 pub fn fit_16_9(outer: Rect) -> Rect {
@@ -513,4 +547,42 @@ pub fn install_fonts(ctx: &egui::Context, custom_font: Option<&std::path::Path>)
     fonts.families.insert(FontFamily::Name(SERIF_FONT.into()), serif);
     fonts.families.insert(FontFamily::Name(OUTPUT_FONT.into()), family);
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    fn edge() -> image::DynamicImage {
+        let img = image::RgbaImage::from_fn(64, 64, |x, _| if x < 32 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255; 4]) });
+        image::DynamicImage::ImageRgba8(img)
+    }
+
+    fn soft(px: &image::RgbaImage) -> bool {
+        let y = px.height() / 2;
+        (0..px.width()).any(|x| (40..=215).contains(&px.get_pixel(x, y)[0]))
+    }
+
+    #[test]
+    fn only_the_blurred_copy_is_blurred() {
+        assert!(soft(&picture_pixels(&edge(), true, 4096)));
+        assert!(!soft(&picture_pixels(&edge(), false, 4096)), "the sharp picture stays sharp");
+        assert_eq!(picture_pixels(&edge(), false, 16).width(), 16, "big pictures are made smaller");
+    }
+
+    #[test]
+    fn a_forgotten_picture_forgets_its_blurred_copy_too() {
+        let dir = std::env::temp_dir().join(format!("oh-presenter-blur-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        edge().save(dir.join("edge.png")).unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new(dir.clone());
+        let sharp = cache.get(&ctx, "edge.png").unwrap();
+        let soft = cache.get_blurred(&ctx, "edge.png").unwrap();
+        assert_ne!(sharp.id(), soft.id());
+        assert_eq!(cache.map.len(), 2);
+        cache.forget("edge.png");
+        assert!(cache.map.is_empty(), "{:?}", cache.map.keys().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

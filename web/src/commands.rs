@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 pub enum Kind {
     Text,
     Int,
+    Bool,
     OneOf(&'static [&'static str]),
 }
 
@@ -33,6 +34,8 @@ const fn p(name: &'static str, kind: Kind, required: bool, help: &'static str) -
 
 const ON_OFF: Kind = Kind::OneOf(&["on", "off"]);
 pub const TABS: &[&str] = &["service", "songs", "bible", "settings"];
+/// The sections of the Settings tab, in the order of its buttons (`show-tab section=`).
+pub const SETTINGS_SECTIONS: &[&str] = &["general", "text-slides", "alerts", "bible", "marks"];
 
 pub const COMMANDS: &[Spec] = &[
     // Service
@@ -59,6 +62,41 @@ pub const COMMANDS: &[Spec] = &[
         help: "Rename the selected item; empty = its own title",
         params: &[p("name", Kind::Text, false, "the new name")],
     },
+    Spec {
+        name: "song-item",
+        help: "The selected song item (Service tab): its rows (parts) and their texts per column. A song saved in the library and not changed unsaved in the Songs tab can be edited (the library song changes too). Without parameters: the rows",
+        params: &[
+            p(
+                "update",
+                Kind::Bool,
+                false,
+                "first replace the service's copy with the library's song (when it differs, it cannot be edited)",
+            ),
+            p("row", Kind::Int, false, "row (part) number from 1; with text=: its new text"),
+            p("column", Kind::Int, false, "column number from 1 (default 1)"),
+            p("text", Kind::Text, false, "with row=: the new text of that row's column (a line with only --- starts a new slide)"),
+            p(
+                "add",
+                Kind::Text,
+                false,
+                "add a row (part) with this mark: V, C, P, B, I, E, O (the Add: buttons); its first cell is then being edited",
+            ),
+            p(
+                "mark",
+                Kind::Text,
+                false,
+                "as a mark key (V, C, …): the first slide of that name; again: the next differently numbered one (V1 → V2 → V1)",
+            ),
+            p("select", Kind::Bool, false, "select the cell row=, column= (as a click on it; in live mode its row goes live)"),
+            p(
+                "copy",
+                Kind::Bool,
+                false,
+                "copy the selected cell's text (or row=, column=) to the clipboard (key Shift+C); answers the text",
+            ),
+            p("edit", Kind::Bool, false, "start editing the selected cell (key Shift+E), when the song can be edited"),
+        ],
+    },
     Spec { name: "move-up", help: "Move up (the selected item)", params: &[] },
     Spec { name: "move-down", help: "Move down (the selected item)", params: &[] },
     Spec { name: "remove-item", help: "Remove from service (the selected item)", params: &[] },
@@ -69,10 +107,18 @@ pub const COMMANDS: &[Spec] = &[
         help: "Select a slide of the selected item (live mode: it goes live)",
         params: &[p("slide", Kind::Int, true, "its number (from 1)")],
     },
-    Spec { name: "next-slide", help: "Next slide", params: &[] },
-    Spec { name: "prev-slide", help: "Previous slide", params: &[] },
-    Spec { name: "first-slide", help: "First slide", params: &[] },
-    Spec { name: "last-slide", help: "Last slide", params: &[] },
+    Spec {
+        name: "next-slide",
+        help: "Next slide (a song: its next cell in the order the rows are shown, each part once; a bible item: its next verse; it never leaves the item, next-item does)",
+        params: &[],
+    },
+    Spec {
+        name: "prev-slide",
+        help: "Previous slide (a song: its previous cell in the order the rows are shown; a bible item: its previous verse; it never leaves the item, prev-item does)",
+        params: &[],
+    },
+    Spec { name: "first-slide", help: "First slide (a song: its first cell)", params: &[] },
+    Spec { name: "last-slide", help: "Last slide (a song: its last cell)", params: &[] },
     Spec { name: "next-item", help: "Next item", params: &[] },
     Spec { name: "prev-item", help: "Previous item", params: &[] },
     Spec { name: "go-live", help: "Go live (the selected slide)", params: &[] },
@@ -88,16 +134,63 @@ pub const COMMANDS: &[Spec] = &[
     Spec { name: "alert", help: "Alert: a message running across the output", params: &[p("text", Kind::Text, true, "the message")] },
     Spec { name: "stop-alert", help: "Stop the alert", params: &[] },
     // Tabs
-    Spec { name: "show-tab", help: "Show a tab", params: &[p("tab", Kind::OneOf(TABS), true, "the tab")] },
+    Spec {
+        name: "show-tab",
+        help: "Show a tab (Settings: also one of its sections)",
+        params: &[
+            p("tab", Kind::OneOf(TABS), true, "the tab"),
+            p("section", Kind::OneOf(SETTINGS_SECTIONS), false, "with tab=settings: the section shown (the buttons on its left)"),
+        ],
+    },
     Spec { name: "list-songs", help: "Songs of the library", params: &[p("search", Kind::Text, false, "only titles containing this")] },
     Spec { name: "list-bibles", help: "Bibles (id, name; * = current)", params: &[] },
     Spec {
         name: "bible",
-        help: "Bible tab: search (a reference like \"John 3:16\" / \"Jan 3,16-18\", or words), show (the found verses live) or add (to the service)",
+        help: "Bible tab: search (a reference like \"John 3:16\" / \"Jan 3,16-18\", or words), show (the found verses live), add (to the service) or add-whole (the whole bible to the service: an item that opens at the chapter found / browsed and shows any verse from its lists, as Add whole Bible). Word search can be limited to a testament and / or a book",
         params: &[
-            p("action", Kind::OneOf(&["search", "show", "add"]), true, "search / show / add"),
+            p(
+                "action",
+                Kind::OneOf(&["search", "show", "add", "add-whole"]),
+                true,
+                "search / show / add (to the service) / add-whole (the whole bible to the service)",
+            ),
             p("query", Kind::Text, false, "reference or words"),
             p("bible", Kind::Text, false, "bible id, name or abbreviation (default: the current one)"),
+            p(
+                "testament",
+                Kind::OneOf(&["all", "old", "new"]),
+                false,
+                "word search only in this testament (it stays set, as in the Bible tab)",
+            ),
+            p("book", Kind::Text, false, "word search only in this book (name; empty or all = every book; it stays set)"),
+        ],
+    },
+    Spec {
+        name: "bible-item",
+        help: "The selected bible item of the service (Service tab): translations / languages shown on the output, its search, and any verse of the bible shown. Without parameters: what it shows",
+        params: &[
+            p("book", Kind::Text, false, "a book of the bible (name or its first letters) for the lists (as typing in the Book list)"),
+            p("chapter", Kind::Int, false, "chapter (of book=, else of the book shown now); with verse= it is shown"),
+            p(
+                "verse",
+                Kind::Int,
+                false,
+                "verse to show (in chapter=, default the chapter shown now): live mode on — live, off — chosen only (as a click; go-live shows it)",
+            ),
+            p(
+                "translation",
+                Kind::Text,
+                false,
+                "show this translation (id, name or abbreviation): replaces the one of its language, or adds its language",
+            ),
+            p("language", Kind::Text, false, "a language code (en, cs, …) to turn on or off (with show=)"),
+            p("show", ON_OFF, false, "with language=: on = shown on the output, off = not"),
+            p(
+                "search",
+                Kind::Text,
+                false,
+                "as the search above the verse shown now: a reference (\"John 3:16\") opens its chapter, words list the verses found (in the shown translations); nothing goes live",
+            ),
         ],
     },
     // State and settings
@@ -118,6 +211,7 @@ fn schema(kind: Kind) -> Value {
     match kind {
         Kind::Text => json!({"type": "string"}),
         Kind::Int => json!({"type": "integer"}),
+        Kind::Bool => json!({"type": "boolean"}),
         Kind::OneOf(words) => json!({"type": "string", "enum": words}),
     }
 }
@@ -155,6 +249,7 @@ pub fn check(name: &str, args: &serde_json::Map<String, Value>) -> Result<&'stat
         let ok = match p.kind {
             Kind::Text => v.is_string(),
             Kind::Int => v.is_i64() || v.is_u64(),
+            Kind::Bool => v.is_boolean(),
             Kind::OneOf(words) => v.as_str().is_some_and(|s| words.contains(&s)),
         };
         if !ok {
@@ -163,6 +258,7 @@ pub fn check(name: &str, args: &serde_json::Map<String, Value>) -> Result<&'stat
                 match p.kind {
                     Kind::Text => "a text".to_string(),
                     Kind::Int => "a whole number".to_string(),
+                    Kind::Bool => "true or false".to_string(),
                     Kind::OneOf(w) => format!("one of {}", w.join(", ")),
                 }
             ));

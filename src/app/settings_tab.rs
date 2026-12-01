@@ -1,3 +1,4 @@
+use super::keynav::Following;
 use super::{App, WriteKind};
 use crate::i18n::{t, tf};
 use crate::model::{FooterPosition, HAlign, Rgba, VAlign};
@@ -12,6 +13,73 @@ pub enum Capture {
     Action(Action),
     Mark(usize),
 }
+
+/// The sections of the Settings tab (the buttons on its left, see diagramS.odg page 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    General,
+    TextSlides,
+    Alerts,
+    Bible,
+    /// Slide marks and keyboard shortcuts.
+    Marks,
+    /// Advanced settings, network outputs and the clock on the output.
+    Advanced,
+}
+
+impl SettingsSection {
+    /// In the order of the buttons.
+    pub const ALL: [SettingsSection; 6] = [
+        SettingsSection::General,
+        SettingsSection::TextSlides,
+        SettingsSection::Alerts,
+        SettingsSection::Bible,
+        SettingsSection::Marks,
+        SettingsSection::Advanced,
+    ];
+
+    /// Translation key of the section's button.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            SettingsSection::General => "settings.general",
+            SettingsSection::TextSlides => "settings.text_slides",
+            SettingsSection::Alerts => "settings.alerts",
+            SettingsSection::Bible => "settings.bible",
+            SettingsSection::Marks => "settings.marks_shortcuts",
+            SettingsSection::Advanced => "settings.advanced_section",
+        }
+    }
+
+    /// The section's name in the commands (`show-tab tab=settings section=…`).
+    pub fn command_name(self) -> &'static str {
+        match self {
+            SettingsSection::General => "general",
+            SettingsSection::TextSlides => "text-slides",
+            SettingsSection::Alerts => "alerts",
+            SettingsSection::Bible => "bible",
+            SettingsSection::Marks => "marks",
+            SettingsSection::Advanced => "advanced",
+        }
+    }
+
+    pub fn from_command_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.command_name() == name)
+    }
+}
+
+/// Keys that cannot be changed, listed under the shortcuts (Settings › Slide marks &
+/// keyboard shortcuts): the keys and the translation key of what they do.
+pub const FIXED_KEYS: [(&str, &str); 8] = [
+    ("Alt + …", "settings.fixed_alt"),
+    ("Tab, Shift+Tab", "settings.fixed_tab"),
+    ("↑ ↓ PgUp PgDn Home End", "settings.fixed_scroll"),
+    ("Enter", "settings.fixed_enter"),
+    ("Esc", "settings.fixed_esc"),
+    ("1 – 9", "settings.fixed_digits"),
+    ("a – z, 0 – 9", "settings.fixed_type_list"),
+    ("Ctrl+C, Ctrl+V, Ctrl+X, Ctrl+A", "settings.fixed_text"),
+];
 
 fn color_row(ui: &mut egui::Ui, label: &str, c: &mut Rgba) -> bool {
     ui.label(label);
@@ -39,6 +107,14 @@ fn color_dot(ui: &mut egui::Ui, color: egui::Color32) {
     ui.painter().circle(rect.center(), 7.0, color, egui::Stroke::new(1.0, egui::Color32::from_gray(140)));
 }
 
+/// Settings › Data: where the program keeps its files.
+fn settings_data(ui: &mut egui::Ui) {
+    ui.heading(t("settings.data"));
+    ui.label(tf("settings.data_dir", &[("dir", &paths().data.to_string_lossy())]));
+    ui.label(tf("settings.config_dir", &[("dir", &paths().config.to_string_lossy())]));
+    ui.label(tf("settings.backups_dir", &[("dir", &paths().backups().to_string_lossy())]));
+}
+
 fn settings_about(ui: &mut egui::Ui) {
     ui.heading(t("settings.about"));
     ui.label(RichText::new("oh! Presenter").size(22.0).strong());
@@ -52,38 +128,83 @@ fn settings_about(ui: &mut egui::Ui) {
 }
 
 impl App {
+    /// The Settings tab: the section buttons on the left, the chosen section on the right,
+    /// the data locations and "About" below, across the whole width (diagramS.odg page 1).
     pub fn settings_tab(&mut self, ui: &mut egui::Ui) {
         self.capture_keys(ui.ctx());
-        self.key_scroll_area(ui, "settings", egui::ScrollArea::vertical().auto_shrink([false, false]), |app, ui| {
-            ui.set_max_width(900.0);
-            let mut changed = false;
-            changed |= app.settings_general(ui);
-            ui.separator();
-            changed |= app.settings_display(ui);
-            ui.separator();
-            changed |= app.settings_clock(ui);
-            ui.separator();
-            changed |= app.settings_alerts(ui);
-            ui.separator();
-            app.settings_network(ui);
-            ui.separator();
-            app.settings_bible(ui);
-            ui.separator();
-            changed |= app.settings_marks(ui);
-            ui.separator();
-            changed |= app.settings_shortcuts(ui);
-            ui.separator();
-            changed |= app.settings_advanced(ui);
-            ui.separator();
-            ui.heading(t("settings.data"));
-            ui.label(tf("settings.data_dir", &[("dir", &paths().data.to_string_lossy())]));
-            ui.label(tf("settings.config_dir", &[("dir", &paths().config.to_string_lossy())]));
-            ui.label(tf("settings.backups_dir", &[("dir", &paths().backups().to_string_lossy())]));
-            ui.separator();
-            settings_about(ui);
-            if changed {
-                app.save_settings();
+        egui::Panel::bottom("settings_data_about").resizable(true).default_size(150.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("settings_data_about").auto_shrink([false, false]).show(ui, |ui| {
+                ui.columns(2, |cols| {
+                    settings_data(&mut cols[0]);
+                    settings_about(&mut cols[1]);
+                });
+            });
+        });
+        egui::Panel::left("settings_sections").resizable(false).default_size(200.0).show(ui, |ui| {
+            ui.heading(t("settings.title"));
+            ui.add_space(4.0);
+            // every button with a visible border (also the ones not chosen)
+            let border = egui::Stroke::new(1.0, ui.visuals().widgets.inactive.fg_stroke.color.gamma_multiply(0.45));
+            let width = ui.available_width();
+            let padding = ui.spacing().button_padding;
+            for section in SettingsSection::ALL {
+                let label = t(section.label_key());
+                // as high as its (wrapped) label needs, with room for the frame growing under
+                // the pointer: a label of two lines must not change the button's size
+                let text_h = egui::WidgetText::from(label.as_str())
+                    .into_galley(ui, Some(egui::TextWrapMode::Wrap), width - 2.0 * padding.x, egui::TextStyle::Button)
+                    .size()
+                    .y;
+                let height = (text_h + 2.0 * padding.y + 6.0).max(28.0);
+                let button = egui::Button::new(label).selected(self.settings_section == section).stroke(border);
+                let r = ui.add_sized([width, height], button);
+                if r.clicked() {
+                    self.settings_section = section;
+                }
             }
+            if self.settings_section == SettingsSection::Advanced {
+                ui.add_space(6.0);
+                ui.weak(t("settings.advanced_contains"));
+            }
+        });
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            // every section scrolls on its own (and keeps its place)
+            let name = match self.settings_section {
+                SettingsSection::General => "settings_general",
+                SettingsSection::TextSlides => "settings_text_slides",
+                SettingsSection::Alerts => "settings_alerts",
+                SettingsSection::Bible => "settings_bible",
+                SettingsSection::Marks => "settings_marks",
+                SettingsSection::Advanced => "settings_advanced",
+            };
+            self.key_scroll_area(ui, name, egui::ScrollArea::vertical().auto_shrink([false, false]), |app, ui| {
+                ui.set_max_width(900.0);
+                let changed = match app.settings_section {
+                    SettingsSection::General => app.settings_general(ui),
+                    SettingsSection::TextSlides => app.settings_display(ui),
+                    SettingsSection::Alerts => app.settings_alerts(ui),
+                    SettingsSection::Bible => {
+                        app.settings_bible(ui);
+                        false
+                    }
+                    SettingsSection::Marks => {
+                        let marks = app.settings_marks(ui);
+                        ui.separator();
+                        marks | app.settings_shortcuts(ui)
+                    }
+                    SettingsSection::Advanced => {
+                        let mut changed = app.settings_advanced(ui);
+                        ui.separator();
+                        app.settings_network(ui);
+                        ui.separator();
+                        changed |= app.settings_clock(ui);
+                        changed
+                    }
+                };
+                if changed {
+                    app.save_settings();
+                }
+            });
         });
     }
 
@@ -127,7 +248,7 @@ impl App {
                 let current = langs.iter().find(|(c, _)| *c == self.settings.language).map(|(_, n)| n.clone()).unwrap_or_default();
                 egui::ComboBox::from_id_salt("lang").selected_text(current).show_ui(ui, |ui| {
                     for (code, name) in &langs {
-                        if ui.selectable_label(*code == self.settings.language, format!("{name} ({code})")).clicked() {
+                        if ui.selectable_label(*code == self.settings.language, format!("{name} ({code})")).following_focus().clicked() {
                             self.settings.language = code.clone();
                             crate::i18n::set_language(code);
                             changed = true;
@@ -152,12 +273,12 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.selectable_label(self.settings.dark_mode, t("settings.dark")).clicked() {
                     self.settings.dark_mode = true;
-                    ui.ctx().set_visuals(egui::Visuals::dark());
+                    App::apply_style(ui.ctx(), &self.settings);
                     changed = true;
                 }
                 if ui.selectable_label(!self.settings.dark_mode, t("settings.light")).clicked() {
                     self.settings.dark_mode = false;
-                    ui.ctx().set_visuals(egui::Visuals::light());
+                    App::apply_style(ui.ctx(), &self.settings);
                     changed = true;
                 }
             });
@@ -253,12 +374,16 @@ impl App {
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| t("settings.none"));
             egui::ComboBox::from_id_salt("bg_design").selected_text(current).show_ui(ui, |ui| {
-                if ui.selectable_label(self.settings.text_background_design.is_none(), t("settings.none")).clicked() {
+                if ui.selectable_label(self.settings.text_background_design.is_none(), t("settings.none")).following_focus().clicked() {
                     self.settings.text_background_design = None;
                     changed = true;
                 }
                 for d in &self.lib.designs {
-                    if ui.selectable_label(self.settings.text_background_design.as_ref() == Some(&d.id), &d.name).clicked() {
+                    if ui
+                        .selectable_label(self.settings.text_background_design.as_ref() == Some(&d.id), &d.name)
+                        .following_focus()
+                        .clicked()
+                    {
                         self.settings.text_background_design = Some(d.id.clone());
                         changed = true;
                     }
@@ -550,6 +675,7 @@ impl App {
             }
         });
         ui.weak(t("settings.shortcuts_hint"));
+        ui.label(t("settings.slide_keys_in_item"));
         ui.weak(t("settings.shortcuts_output"));
         egui::Grid::new("shortcuts").striped(true).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
             for a in Action::ALL {
@@ -588,6 +714,15 @@ impl App {
                         changed = true;
                     }
                 });
+                ui.end_row();
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new(t("settings.fixed_keys")).strong());
+        egui::Grid::new("fixed_keys").striped(true).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            for (keys, key) in FIXED_KEYS {
+                ui.label(keys);
+                ui.label(t(key));
                 ui.end_row();
             }
         });

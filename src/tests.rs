@@ -195,6 +195,10 @@ struct Harness {
     app: crate::app::App,
     /// Every text drawn in the last frame.
     texts: Vec<String>,
+    /// Every shape drawn in the last frame (nested lists flattened).
+    shapes: Vec<eframe::egui::Shape>,
+    /// Texts put on the clipboard in the last frame.
+    copied: Vec<String>,
     // UI tests change the global language, so they run one at a time
     _lock: std::sync::MutexGuard<'static, ()>,
 }
@@ -208,7 +212,7 @@ impl Harness {
         let settings = crate::settings::Settings { network_enabled: false, language: "en".into(), ..Default::default() };
         crate::i18n::set_language("en");
         let app = crate::app::App::with_settings(&ctx, settings);
-        let mut h = Self { ctx, app, texts: vec![], _lock: lock };
+        let mut h = Self { ctx, app, texts: vec![], shapes: vec![], copied: vec![], _lock: lock };
         h.frame(vec![]);
         h
     }
@@ -237,6 +241,66 @@ impl Harness {
         for s in &out.shapes {
             collect(&s.shape, &mut self.texts);
         }
+        fn flat(shape: &eframe::egui::Shape, out: &mut Vec<eframe::egui::Shape>) {
+            match shape {
+                eframe::egui::Shape::Vec(v) => v.iter().for_each(|s| flat(s, out)),
+                s => out.push(s.clone()),
+            }
+        }
+        self.shapes.clear();
+        for s in &out.shapes {
+            flat(&s.shape, &mut self.shapes);
+        }
+        self.copied = out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                eframe::egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+    }
+
+    /// Where text `text` was drawn in the last frame, below the top bar and left of `x`.
+    fn text_rect_left_of(&self, text: &str, x: f32) -> Option<eframe::egui::Rect> {
+        self.text_shapes()
+            .into_iter()
+            .map(|t| (t.galley.text(), t.visual_bounding_rect()))
+            .find(|(t, r)| *t == text && r.right() < x && r.top() > 40.0)
+            .map(|(_, r)| r)
+    }
+
+    /// Where text `text` was drawn in the last frame (the first one).
+    fn text_rect(&self, text: &str) -> Option<eframe::egui::Rect> {
+        self.text_shapes().into_iter().find(|t| t.galley.text() == text).map(|t| t.visual_bounding_rect())
+    }
+
+    fn text_shapes(&self) -> Vec<&eframe::egui::epaint::TextShape> {
+        self.shapes
+            .iter()
+            .filter_map(|s| match s {
+                eframe::egui::Shape::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The pictures (textured meshes, not text) drawn in the last frame.
+    fn pictures(&self) -> Vec<eframe::egui::Rect> {
+        self.shapes
+            .iter()
+            .filter_map(|s| match s {
+                eframe::egui::Shape::Mesh(m) if m.texture_id != eframe::egui::TextureId::default() => Some(m.calc_bounds()),
+                // egui's Image: a rectangle filled with the texture
+                eframe::egui::Shape::Rect(r)
+                    if r.brush.as_ref().is_some_and(|b| b.fill_texture_id != eframe::egui::TextureId::default()) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn press(&mut self, k: eframe::egui::Key) {
@@ -277,18 +341,22 @@ fn ui_presenting_with_keyboard() {
     // V1 C V2a V2b C B C -> slide 2 is verse two (first page)
     h.press(Key::Num2);
     assert_eq!(h.app.sel_slide, 2);
-    // slides: V1 C V2a V2b C B C — B jumps to the bridge, C to the next chorus after it
+    // slides: V1 C V2a V2b C B C — B jumps to the bridge, C to the first chorus (plan 0.3.2:
+    // a name sung several times is reached at its first time only)
     h.press(Key::B);
     assert_eq!(h.app.sel_slide, 5);
     h.press(Key::C);
-    assert_eq!(h.app.sel_slide, 6);
-    h.press(Key::C); // wraps around to the first chorus
     assert_eq!(h.app.sel_slide, 1);
-    // End, then Down moves on to the next item
+    h.press(Key::C); // stays on the first chorus
+    assert_eq!(h.app.sel_slide, 1);
+    // End (the last cell: B, plan round 7), then Down stays in the song (↓ moves between its
+    // cells only); Ctrl+Down moves on to the next item
     h.press(Key::End);
-    assert_eq!(h.app.sel_slide, 6);
+    assert_eq!(h.app.sel_slide, 5);
     h.press(Key::ArrowDown);
-    assert_eq!(h.app.sel_item, Some(ItemRef::Service(1)));
+    assert_eq!((h.app.sel_item, h.app.sel_slide), (Some(ItemRef::Service(0)), 5), "↓ never leaves a song");
+    h.frame(key(Key::ArrowDown, Modifiers::COMMAND));
+    assert_eq!((h.app.sel_item, h.app.sel_slide), (Some(ItemRef::Service(1)), 0));
     // blank screen toggles
     h.press(Key::Period);
     assert!(h.app.blank);
@@ -566,6 +634,11 @@ fn ui_file_dialog_does_not_block() {
     use crate::app::files::{Pending, Purpose};
     use eframe::egui::Key;
     let mut h = Harness::new();
+    // the song this test imports, left in the test library by an earlier run
+    let old: Vec<String> = h.app.lib.songs.iter().filter(|s| s.title == "Song from the dialog").map(|s| s.id.clone()).collect();
+    for id in old {
+        h.app.lib.delete_song(&id).unwrap();
+    }
     h.app.service.items.push(ServiceItem::new(ItemKind::Song(sample_song())));
     h.app.tab = crate::app::Tab::Service;
     h.frame(vec![]);
@@ -587,9 +660,20 @@ fn ui_file_dialog_does_not_block() {
     let file = dir.join("dialog-song.cho");
     std::fs::write(&file, "{title: Song from the dialog}\n{start_of_verse}\nline one\n{end_of_verse}\n").unwrap();
     tx.send(vec![file]).unwrap();
-    h.frame(vec![]);
+    // first the status of what is done with the file is shown (not "a file dialog is open")
+    let before = h.app.sel_slide;
+    h.press(Key::ArrowDown);
     assert!(h.app.file_dialog.is_none());
+    assert_eq!(h.app.sel_slide, before, "keys wait for the file too");
+    let status = crate::i18n::tf("file.busy_import", &[("file", "dialog-song.cho")]);
+    assert!(h.texts.iter().any(|s| s == &status), "{status}: {:?}", h.texts);
+    assert!(!h.texts.iter().any(|s| s == &crate::i18n::t("file.dialog_open")), "{:?}", h.texts);
+    assert!(!h.app.lib.songs.iter().any(|s| s.title == "Song from the dialog"), "not imported yet");
+    // then the work is done and the status is gone
+    h.frame(vec![]);
     assert!(h.app.lib.songs.iter().any(|s| s.title == "Song from the dialog"));
+    h.frame(vec![]);
+    assert!(!h.texts.iter().any(|s| s == &status), "{:?}", h.texts);
 
     // cancelling does nothing; keys work again
     let (pending, _tx) = Pending::answered(Purpose::OpenService, Some(vec![]));
@@ -1018,9 +1102,12 @@ fn ui_bible_word_search_index_per_language() {
 
     // Settings → Bible lists the languages; turning one off deletes its indexes
     h.app.tab = Tab::Settings;
+    h.app.settings_section = crate::app::SettingsSection::TextSlides;
     h.frame(vec![]);
     assert!(h.texts.iter().any(|t| t == "keep above all other windows"));
-    // the bible section is further down the page (0.3.0: more display settings above it)
+    assert!(!h.texts.iter().any(|t| t.starts_with("index: 1 of 1")), "0.3.1: one section at a time");
+    h.app.settings_section = crate::app::SettingsSection::Bible;
+    h.frame(vec![]);
     for _ in 0..25 {
         if h.texts.iter().any(|t| t.starts_with("index: 1 of 1")) {
             break;
@@ -1113,29 +1200,37 @@ fn ui_alt_letters_choose_tabs_and_menus_and_keys_scroll() {
     assert_eq!(h.app.songs.search, "");
     assert_eq!(h.app.songs.song.title, before);
 
-    // End / Home scroll the settings page
+    // End / Home scroll the settings page (0.3.1: its section; the section buttons on the
+    // left and Data / About below stay where they are)
     h.app.tab = Tab::Settings;
+    h.app.settings_section = crate::app::SettingsSection::Marks;
+    let top = "Slide marks";
+    let end = "Slide designer: Delete, Ctrl+A, Ctrl+D and arrow keys are fixed.";
     h.frame(vec![]);
     h.frame(vec![]);
-    assert!(h.texts.iter().any(|t| t == "General"));
+    assert!(h.texts.iter().any(|t| t == top));
+    assert!(!h.texts.iter().any(|t| t == end), "the section is longer than the window");
     h.press(Key::End);
     h.frame(vec![]);
-    assert!(!h.texts.iter().any(|t| t == "General"), "scrolled to the end");
-    assert!(h.texts.iter().any(|t| t.contains("About")), "{:?}", h.texts);
+    assert!(!h.texts.iter().any(|t| t == top), "scrolled to the end");
+    assert!(h.texts.iter().any(|t| t == end), "{:?}", h.texts);
+    for fixed in ["General", "Advanced", "About oh! Presenter", "Data"] {
+        assert!(h.texts.iter().any(|t| t == fixed), "{fixed} stays: {:?}", h.texts);
+    }
     h.press(Key::Home);
     h.frame(vec![]);
-    assert!(h.texts.iter().any(|t| t == "General"), "back at the top");
+    assert!(h.texts.iter().any(|t| t == top), "back at the top");
     h.press(Key::PageDown);
     h.frame(vec![]);
-    assert!(!h.texts.iter().any(|t| t == "General"), "a page down");
+    assert!(!h.texts.iter().any(|t| t == top), "a page down");
     h.press(Key::PageUp);
     h.frame(vec![]);
-    assert!(h.texts.iter().any(|t| t == "General"), "and back up");
+    assert!(h.texts.iter().any(|t| t == top), "and back up");
     for _ in 0..8 {
         h.press(Key::ArrowDown);
     }
     h.frame(vec![]);
-    assert!(!h.texts.iter().any(|t| t == "General"), "eight lines down");
+    assert!(!h.texts.iter().any(|t| t == top), "eight lines down");
     // in the service tab the arrows still present (not scroll)
     h.app.tab = Tab::Service;
     h.frame(vec![]);
@@ -1387,6 +1482,8 @@ fn ui_tab_scrolls_the_focused_item_into_view() {
     use eframe::egui::{Key, Order};
     let mut h = Harness::new();
     h.app.tab = Tab::Settings;
+    // the longest section (0.3.1: the Settings show one section at a time)
+    h.app.settings_section = crate::app::SettingsSection::Marks;
     h.frame(vec![]);
     let mut hidden_at_first = 0;
     let mut checked = 0;
@@ -1629,6 +1726,37 @@ fn packaging_versions_match_cargo() {
     assert!(iss.contains(&format!("#define AppVersion \"{version}\"")), "oh-presenter.iss AppVersion must be {version}");
     let metainfo = std::fs::read_to_string(root.join("packaging/flatpak/cz.oh.Presenter.metainfo.xml")).unwrap();
     assert!(metainfo.contains(&format!("<release version=\"{version}\"")), "the newest metainfo release must be {version}");
+}
+
+#[test]
+fn plan_default_song_columns_and_footer_are_unchecked() {
+    let song = crate::app::App::blank_song();
+    assert_eq!(song.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Čeština", "English"]);
+    assert!(!crate::model::TextStyle::default().show_footer);
+}
+
+#[test]
+fn plan_build_outputs_have_versioned_names() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let build = std::fs::read_to_string(root.join("build.sh")).unwrap();
+    assert!(build.contains("dist/oh-presenter-rs_v${VERSION}.deb"));
+    assert!(build.contains("dist/oh-presenter-rs_v${VERSION}.exe"));
+    assert!(build.contains("dist/oh-presenter-rs_v${VERSION}.flatpak"));
+    assert!(build.contains("dist/oh-presenter-rs-setup_v${VERSION}.exe"));
+    // the .deb is copied by its real name (a glob inside quotes would be taken literally)
+    assert!(build.contains("cp \"$CARGO_TARGET_DIR/debian/oh-presenter-rs_${VERSION}-1_amd64.deb\""));
+    let iss = std::fs::read_to_string(root.join("packaging/windows/oh-presenter.iss")).unwrap();
+    assert!(iss.contains("OutputBaseFilename=oh-presenter-rs-setup_v{#AppVersion}"));
+    assert!(build.contains("target/installer/oh-presenter-rs-setup_v$VERSION.exe"));
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    for name in [
+        "oh-presenter-rs_v<version>.deb",
+        "oh-presenter-rs_v<version>.exe",
+        "oh-presenter-rs_v<version>.flatpak",
+        "oh-presenter-rs-setup_v<version>.exe",
+    ] {
+        assert!(readme.contains(name), "{name}");
+    }
 }
 
 #[test]
@@ -2360,25 +2488,18 @@ fn ui_transparent_output_clears_to_nothing() {
 }
 
 #[test]
-fn space_is_no_slide_key_and_old_keys_are_upgraded() {
+fn space_is_no_slide_key_and_missing_actions_get_their_keys() {
     use crate::shortcuts::{Action, KeyBinding};
     use eframe::egui::Key;
     let d = crate::shortcuts::Shortcuts::default();
     assert!(!d.bindings(Action::NextSlide).contains(&KeyBinding::plain(Key::Space)));
     assert_eq!(d.bindings(Action::VideoPlayPause), vec![KeyBinding::plain(Key::Space)]);
     assert_eq!(d.bindings(Action::RenameItem), vec![KeyBinding::plain(Key::F2)]);
-    // settings of 0.1.x: F8 freeze and Space as next slide become the new defaults
-    let mut s: crate::settings::Settings =
-        serde_json::from_str(r#"{"shortcuts":{"Freeze":["F8"],"NextSlide":["ArrowDown","PageDown","ArrowRight","Space"],"Blank":["B"]}}"#)
-            .unwrap();
-    s.upgrade_shortcuts();
-    assert_eq!(s.shortcuts.bindings(Action::Freeze), vec![KeyBinding::plain(Key::Comma)]);
-    assert_eq!(s.shortcuts.bindings(Action::NextSlide), Action::NextSlide.defaults());
-    // a key the user chose stays
-    assert_eq!(s.shortcuts.bindings(Action::Blank), vec![KeyBinding::plain(Key::B)]);
-    let mut own: crate::settings::Settings = serde_json::from_str(r#"{"shortcuts":{"Freeze":["F8","F9"],"NextSlide":["Space"]}}"#).unwrap();
+    // keys the user chose stay as they are (also ones that were defaults once: no old
+    // versions to upgrade from)
+    let mut own: crate::settings::Settings = serde_json::from_str(r#"{"shortcuts":{"Freeze":["F8"],"NextSlide":["Space"]}}"#).unwrap();
     own.upgrade_shortcuts();
-    assert_eq!(own.shortcuts.bindings(Action::Freeze).len(), 2);
+    assert_eq!(own.shortcuts.bindings(Action::Freeze), vec![KeyBinding::plain(Key::F8)]);
     assert_eq!(own.shortcuts.bindings(Action::NextSlide), vec![KeyBinding::plain(Key::Space)]);
     // new actions get their keys
     assert_eq!(own.shortcuts.bindings(Action::RenameItem), vec![KeyBinding::plain(Key::F2)]);
@@ -2462,6 +2583,7 @@ fn ui_f2_renames_the_selected_item() {
     h.press(Key::F2);
     assert!(h.app.dialog.is_none());
     h.app.tab = crate::app::Tab::Settings;
+    h.app.settings_section = crate::app::SettingsSection::Marks;
     h.frame_with(tall());
     assert!(h.texts.iter().any(|t| t == &crate::i18n::t("action.RenameItem")));
     assert!(h.texts.iter().any(|t| t.starts_with("F2")), "{:?}", h.texts.iter().filter(|t| t.contains('F')).collect::<Vec<_>>());
@@ -2730,7 +2852,7 @@ fn cli_options_and_help() {
     assert!(o.windowed && o.mcp && o.mcp_port == Some(4000) && o.live_mode == Some(false) && o.slide == Some(3));
     assert!(parse(&a("--mcp-port 0")).is_err());
     let help = crate::cli::help();
-    assert!(help.contains("0.3.0"));
+    assert!(help.contains("0.3.1"));
     for opt in [
         "--cli",
         "--service",
@@ -2750,9 +2872,9 @@ fn cli_options_and_help() {
     for c in crate::remote::COMMANDS {
         assert!(help.contains(c.name), "{}", c.name);
     }
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.1");
     let readme = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
-    assert!(readme.contains("Current version: **0.3.0**"));
+    assert!(readme.contains("Current version: **0.3.1**"));
 }
 
 #[test]
@@ -2801,6 +2923,11 @@ fn ui_every_command_works() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-home/commands");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // song-item below saves the song in the library: one left by an earlier run goes first
+    let old: Vec<String> = h.app.lib.songs.iter().filter(|s| s.title == "Command song").map(|s| s.id.clone()).collect();
+    for id in old {
+        h.app.lib.delete_song(&id).unwrap();
+    }
     let mut song = sample_song();
     song.title = "Command song".into();
     h.app.lib.songs.push(song);
@@ -2827,6 +2954,54 @@ fn ui_every_command_works() {
     assert!(run(&mut h, "new-service").is_err(), "unsaved changes");
     let list = run(&mut h, "list-items").unwrap();
     assert!(list.contains("Welcome") && list.contains("Command song"), "{list}");
+    // song-item: the song's rows as in the Service tab (0.3.1)
+    assert!(run(&mut h, "song-item").is_err(), "the selected item (Welcome) is no song");
+    run(&mut h, "select-item \"Command song\"").unwrap();
+    let rows = run(&mut h, "song-item").unwrap();
+    assert!(rows.contains("1. V1: verse one") && rows.contains("4. B: bridge"), "{rows}");
+    run(&mut h, "song-item row=2 new chorus text").unwrap();
+    let song_id = match &h.app.service.items[1].kind {
+        ItemKind::Song(s) => {
+            assert_eq!(s.parts[1].text, "new chorus text");
+            s.id.clone()
+        }
+        k => panic!("{k:?}"),
+    };
+    let lib_song = h.app.lib.songs.iter().find(|s| s.id == song_id).unwrap();
+    assert_eq!(lib_song.parts[1].text, "new chorus text", "the library song changes too");
+    run(&mut h, "song-item add=C").unwrap();
+    let ItemKind::Song(s) = &h.app.service.items[1].kind else { panic!() };
+    assert_eq!((s.parts.len(), s.parts[4].code()), (5, "C2".to_string()));
+    assert!(run(&mut h, "song-item row=9 x").is_err());
+    assert!(run(&mut h, "song-item row=1 column=2 x").is_err(), "one column: no second one");
+    assert!(run(&mut h, "song-item add=Q").is_err());
+    assert!(run(&mut h, "song-item some text").is_err(), "text needs a row");
+    // select a cell as a click does, copy its text, start editing it
+    run(&mut h, "song-item select=true row=2 column=1").unwrap();
+    assert_eq!(h.app.service_cell, Some((1, 0)));
+    assert!(run(&mut h, "song-item copy=true").unwrap().contains("new chorus text"));
+    assert!(run(&mut h, "song-item copy=true row=1").unwrap().contains("verse one"));
+    run(&mut h, "song-item edit=true").unwrap();
+    assert!(h.app.service_cell_editing);
+    assert!(run(&mut h, "song-item select=true row=9").is_err());
+    for p in ["select", "copy", "edit"] {
+        assert!(crate::remote::spec("song-item").unwrap().params.iter().any(|x| x.name == p), "{p}");
+    }
+    // open in the Songs tab with unsaved changes: read-only here
+    h.app.songs.song = h.app.lib.songs.iter().find(|s| s.id == song_id).unwrap().clone();
+    h.app.songs.dirty = true;
+    let err = run(&mut h, "song-item row=1 changed").unwrap_err();
+    assert!(err.contains("unsaved changes in the Songs tab"), "{err}");
+    assert!(run(&mut h, "song-item").unwrap().contains("read-only"));
+    h.app.songs.dirty = false;
+    run(&mut h, "song-item row=1 changed").unwrap();
+    assert_eq!(h.app.songs.song.parts[0].text, "changed", "the Songs tab shows it unchanged: it follows");
+    // a song that is not in the library is read-only too
+    let saved = h.app.lib.songs.clone();
+    h.app.lib.songs.retain(|s| s.id != song_id);
+    let err = run(&mut h, "song-item add=V").unwrap_err();
+    assert!(err.contains("not saved in the library"), "{err}");
+    h.app.lib.songs = saved;
     run(&mut h, "select-item Welcome").unwrap();
     assert_eq!(h.app.sel_item, Some(ItemRef::Service(0)));
     run(&mut h, "select-item 2").unwrap();
@@ -2856,6 +3031,10 @@ fn ui_every_command_works() {
     run(&mut h, "move-up").unwrap();
     assert_eq!(h.app.service.items[0].title(), "Opening song");
     run(&mut h, "move-down").unwrap();
+    // edit-item: the selected song opens in the Songs tab
+    run(&mut h, "edit-item").unwrap();
+    assert_eq!(h.app.tab, crate::app::Tab::Songs);
+    run(&mut h, "show-tab service").unwrap();
     run(&mut h, "duplicate-item").unwrap();
     assert_eq!(h.app.service.items.len(), 5);
     run(&mut h, "remove-item").unwrap();
@@ -2889,6 +3068,8 @@ fn ui_every_command_works() {
     assert!(run(&mut h, "list-songs comm").unwrap().contains("Command song"));
     assert!(run(&mut h, "list-designs").unwrap().contains("Command design"));
     run(&mut h, "list-bibles").unwrap();
+    // import-bible: a file that is not there (the import itself: its own test)
+    assert!(run(&mut h, "import-bible /no/such/bible.xml").is_err());
     // a bible
     let b = test_bible("CmdBible", &["In the beginning God created the heaven and the earth.", "And the earth was without form."]);
     let bid = b.meta.id.clone();
@@ -2901,6 +3082,10 @@ fn ui_every_command_works() {
     let n = h.app.service.items.len();
     run(&mut h, &format!("bible add bible={bid} Genesis 1:2")).unwrap();
     assert_eq!(h.app.service.items.len(), n + 1);
+    // add-whole: the whole bible (removed again, the counts below stay)
+    assert!(run(&mut h, "bible add-whole").unwrap().contains(&crate::i18n::t("bible.whole_bible")));
+    assert!(matches!(&h.app.service.items[n + 1].kind, ItemKind::Bible(p) if p.whole));
+    h.app.service.items.truncate(n + 1);
     // add-to-service: the open tab's "Add to service" (Ctrl+Enter)
     assert!(run(&mut h, "add-to-service tab=bible").unwrap().contains("Genesis"));
     assert_eq!((h.app.tab, h.app.service.items.len()), (crate::app::Tab::Bible, n + 2));
@@ -3164,7 +3349,7 @@ fn ui_mcp_server_answers_like_the_buttons() {
     assert_eq!(init.0, 200);
     let init = json(&init.1);
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(init["result"]["serverInfo"]["version"], "0.3.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], "0.3.1");
     assert!(init["result"]["capabilities"]["tools"].is_object());
     assert_eq!(note.0, 202);
     let list = json(&list.1);
@@ -3196,8 +3381,11 @@ fn ui_mcp_server_answers_like_the_buttons() {
     assert_eq!(h.app.mcp_port(), None);
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(), "the server is stopped");
-    // the Advanced section shows the MCP switch
-    h.app.tab = crate::app::Tab::Settings;
+    // the Advanced section shows the MCP switch (show-tab opens it, as its button does)
+    let ctx = h.ctx.clone();
+    let args = crate::remote::parse_line("show-tab settings section=advanced").unwrap().1;
+    h.app.run_command("show-tab", &args, &ctx).unwrap();
+    assert_eq!((h.app.tab, h.app.settings_section), (crate::app::Tab::Settings, crate::app::SettingsSection::Advanced));
     h.frame_with(tall());
     h.frame_with(tall());
     assert!(h.texts.iter().any(|t| t == &crate::i18n::t("settings.mcp_enabled")));
@@ -3217,14 +3405,8 @@ fn tabs_bible_before_designer_and_old_keys_migrate() {
     let all = Action::ALL;
     let pos = |a| all.iter().position(|x| *x == a).unwrap();
     assert!(pos(Action::TabBible) < pos(Action::TabDesigner), "Settings › Keyboard shortcuts lists them in the tabs' order");
-    // settings of 0.2.x with the old default keys get the new ones
-    let mut s = crate::settings::Settings::default();
-    s.shortcuts.map.insert(Action::TabDesigner, vec![KeyBinding::ctrl(Key::Num3)]);
-    s.shortcuts.map.insert(Action::TabBible, vec![KeyBinding::ctrl(Key::Num4)]);
-    s.upgrade_shortcuts();
-    assert_eq!(s.shortcuts.bindings(Action::TabBible), vec![KeyBinding::ctrl(Key::Num3)]);
-    assert_eq!(s.shortcuts.bindings(Action::TabDesigner), vec![KeyBinding::ctrl(Key::Num4)]);
     // keys the user chose stay
+    let mut s = crate::settings::Settings::default();
     s.shortcuts.map.insert(Action::TabBible, vec![KeyBinding::ctrl(Key::B)]);
     s.upgrade_shortcuts();
     assert_eq!(s.shortcuts.bindings(Action::TabBible), vec![KeyBinding::ctrl(Key::B)]);
@@ -3334,7 +3516,7 @@ fn draw_text_slide(scene: &TextScene) -> (Vec<(String, eframe::egui::Rect)>, boo
 
 #[test]
 fn stacked_columns_have_one_empty_line_between_and_the_reference_below() {
-    let style = TextStyle { shadow: false, ..Default::default() };
+    let style = TextStyle { shadow: false, show_footer: true, ..Default::default() };
     let scene = TextScene {
         text: "verse from column one".into(),
         extra: vec!["verse from column two".into()],
@@ -3733,6 +3915,10 @@ fn keep_awake_is_off_in_tests_but_the_setting_exists() {
     h.frame(vec![]);
     assert!(h.texts.iter().any(|t| t == "Keep the computer awake while the program runs"), "{:?}", h.texts);
     assert_eq!(crate::awake::PORTAL_FLAGS, 12, "idle + suspend");
+    // the text layout options (0.3.1: in the Text slides section)
+    h.app.settings_section = crate::app::SettingsSection::TextSlides;
+    h.frame(vec![]);
+    h.frame(vec![]);
     for label in ["Text position", "Additional info position", "Below the text", "Bible reference shows"] {
         assert!(h.texts.iter().any(|t| t == label), "{label}");
     }
@@ -4104,15 +4290,13 @@ fn ui_ctrl_enter_adds_to_service() {
 fn bible_and_song_references_have_their_own_options() {
     use crate::settings::Settings;
     let s = Settings::default();
-    assert!(s.show_bible_reference && s.text_style.show_footer);
-    // settings of 0.3.0 had one option for both: the bible keeps what it said
-    let old = br#"{"text_style":{"background":[0,0,0,255],"color":[255,255,255,255],"max_font_size":50.0,"footer_size":20.0,"show_footer":false,"shadow":true}}"#;
-    let s = Settings::from_json(old).unwrap();
-    assert!(!s.show_bible_reference && !s.text_style.show_footer);
-    let new = br#"{"text_style":{"background":[0,0,0,255],"color":[255,255,255,255],"max_font_size":50.0,"footer_size":20.0,"show_footer":false,"shadow":true},"show_bible_reference":true}"#;
-    let s = Settings::from_json(new).unwrap();
     assert!(s.show_bible_reference && !s.text_style.show_footer);
-    assert!(Settings::from_json(b"not json").is_none());
+    // saved settings are read as they are (no conversion of older versions' settings)
+    let saved = br#"{"text_style":{"background":[0,0,0,255],"color":[255,255,255,255],"max_font_size":50.0,"footer_size":20.0,"show_footer":true,"shadow":true},"show_bible_reference":false}"#;
+    let s: Settings = serde_json::from_slice(saved).unwrap();
+    assert!(!s.show_bible_reference && s.text_style.show_footer);
+    let without: Settings = serde_json::from_slice(br#"{"text_style":{"show_footer":false}}"#).unwrap();
+    assert!(without.show_bible_reference, "a missing option has its default");
 
     let mut h = Harness::new();
     let b = test_bible("RefBible", &["In the beginning God created the heaven and the earth."]);
@@ -4134,14 +4318,18 @@ fn bible_and_song_references_have_their_own_options() {
             })
             .collect()
     };
+    // 0.3.1: songs and texts show no title by default
+    assert_eq!(shown(&h), vec![true, false, false]);
+    h.app.settings.text_style.show_footer = true;
     assert_eq!(shown(&h), vec![true, true, true]);
     h.app.settings.show_bible_reference = false;
     assert_eq!(shown(&h), vec![false, true, true], "only the bible's reference is gone");
     h.app.settings.show_bible_reference = true;
     h.app.settings.text_style.show_footer = false;
     assert_eq!(shown(&h), vec![true, false, false], "songs and texts lose their title, the bible keeps its reference");
-    // the settings page has both options, and set-setting changes the bible's
+    // the settings page (Text slides) has both options, and set-setting changes the bible's
     h.app.tab = crate::app::Tab::Settings;
+    h.app.settings_section = crate::app::SettingsSection::TextSlides;
     h.frame(vec![]);
     h.frame(vec![]);
     assert!(h.texts.iter().any(|t| t == "Bible: show the reference"), "{:?}", h.texts);
@@ -4150,4 +4338,2050 @@ fn bible_and_song_references_have_their_own_options() {
     let args = crate::remote::parse_line("set-setting show_bible_reference false").unwrap().1;
     h.app.run_command("set-setting", &args, &ctx).unwrap();
     assert!(!h.app.settings.show_bible_reference);
+}
+
+// ---------------------------------------------------------------------------
+// 0.3.1 (plan.txt): the Settings sections, songs edited in the Service tab, the bible
+// item's search, picture previews, blue add icons, defaults
+
+#[test]
+fn settings_sections_on_the_left_data_and_about_below() {
+    use crate::app::{SettingsSection, Tab};
+    let mut h = Harness::new();
+    h.app.tab = Tab::Settings;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.app.settings_section, SettingsSection::General);
+    // the buttons of diagramS.odg page 1, one below the other, in this order
+    let labels = ["General", "Text slides", "Alerts", "Bible", "Slide marks & keyboard shortcuts", "Advanced"];
+    let buttons: Vec<eframe::egui::Rect> =
+        labels.iter().map(|l| h.text_rect_left_of(l, 250.0).unwrap_or_else(|| panic!("{l}: {:?}", h.texts))).collect();
+    for w in buttons.windows(2) {
+        assert!(w[0].center().y + 10.0 < w[1].center().y, "{buttons:?}");
+        assert!((w[0].center().x - w[1].center().x).abs() < 3.0, "one column: {buttons:?}");
+    }
+    // the chosen section on the right of them
+    let language = h.text_rect("Language").expect("General shows the language");
+    assert!(language.left() > buttons[4].right(), "{language:?} {buttons:?}");
+    // Data and About below everything, from the window's left edge
+    let data = h.text_rect("Data").unwrap();
+    let about = h.text_rect("About oh! Presenter").unwrap();
+    assert!(data.top() > buttons[5].bottom() && data.top() > language.bottom());
+    assert!(data.left() < buttons[0].left() && data.left() < 40.0, "{data:?}");
+    assert!(about.left() > data.right() && (about.bottom() - data.bottom()).abs() < 3.0, "Data | About: {data:?} {about:?}");
+    // one section at a time: a click on Alerts shows the alert settings only
+    h.frame(click_at(buttons[2].center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.settings_section, SettingsSection::Alerts);
+    assert!(h.texts.iter().any(|t| t == "Default message"), "{:?}", h.texts);
+    assert!(!h.texts.iter().any(|t| t == "Language"));
+    assert!(h.texts.iter().any(|t| t == "About oh! Presenter"), "About stays");
+    // Advanced: the advanced settings, the network outputs and the clock
+    h.frame(click_at(buttons[5].center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.settings_section, SettingsSection::Advanced);
+    for t in ["Advanced settings", "Network outputs", "Clock on the output"] {
+        assert!(h.texts.iter().any(|x| x == t), "{t}: {:?}", h.texts);
+    }
+    assert!(!h.texts.iter().any(|t| t == "Default message"));
+    // Text slides › Additional info: "Songs and texts: show the title" is off by default
+    h.frame(click_at(buttons[1].center()));
+    h.frame(vec![]);
+    assert!(h.texts.iter().any(|t| t == "Additional info"));
+    assert!(h.texts.iter().any(|t| t == "Songs and texts: show the title"));
+    assert!(!h.app.settings.text_style.show_footer);
+    // Slide marks & keyboard shortcuts: the marks, the shortcuts and the fixed keys
+    h.app.settings_section = SettingsSection::Marks;
+    h.frame_with(tall());
+    h.frame_with(tall());
+    for t in ["Slide marks", "Keyboard shortcuts", "Fixed keys", "Tab, Shift+Tab", "Alt + …"] {
+        assert!(h.texts.iter().any(|x| x == t), "{t}: {:?}", h.texts);
+    }
+    assert!(h.texts.iter().any(|t| t.starts_with("Search (songs; the bible tab; the selected bible item")), "Find says where it searches");
+    // every section has a command name for show-tab, and back
+    for s in SettingsSection::ALL {
+        assert_eq!(SettingsSection::from_command_name(s.command_name()), Some(s));
+    }
+    crate::i18n::set_language("cs");
+    assert_eq!(crate::i18n::t("settings.marks_shortcuts"), "Značky snímků a klávesové zkratky");
+    assert_eq!(crate::i18n::t("settings.advanced_section"), "Pokročilé");
+    crate::i18n::set_language("en");
+}
+
+/// A song with two columns, saved in the library, as the only item of the service.
+fn two_column_song_in_service(h: &mut Harness) -> Song {
+    let old: Vec<String> = h.app.lib.songs.iter().filter(|s| s.title == "Two columns").map(|s| s.id.clone()).collect();
+    for id in old {
+        h.app.lib.delete_song(&id).unwrap();
+    }
+    let mut song = crate::app::App::blank_song();
+    song.title = "Two columns".into();
+    song.parts[0].text = "jedna\ndvě\ntři\nčtyři\npět".into();
+    *song.parts[0].column_text_mut(1) = "one".into();
+    song.parts.push(SongPart { tag: "C".into(), number: 0, text: "refrén".into(), translations: vec!["chorus".into()] });
+    h.app.lib.save_song(&song).unwrap();
+    h.app.service.items.push(ServiceItem::new(ItemKind::Song(song.clone())));
+    h.app.settings.live_follows_selection = false;
+    h.app.tab = crate::app::Tab::Service;
+    h.app.select(crate::app::ItemRef::Service(0), 0);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    song
+}
+
+fn item_song(h: &Harness) -> Song {
+    match &h.app.service.items[0].kind {
+        ItemKind::Song(s) => s.clone(),
+        k => panic!("{k:?}"),
+    }
+}
+
+#[test]
+fn service_song_items_are_edited_in_the_middle_column() {
+    use crate::app::ItemRef;
+    let mut h = Harness::new();
+    let song = two_column_song_in_service(&mut h);
+    // the texts in fields under their column names, instead of the slide pictures
+    for t in ["Čeština", "English", "jedna\ndvě\ntři\nčtyři\npět", "one", "refrén", "chorus", "V1", "C"] {
+        assert!(h.texts.iter().any(|x| x == t), "{t}: {:?}", h.texts);
+    }
+    assert!(!h.texts.iter().any(|t| t.starts_with("1  V1") || t.starts_with("2  C")), "no slide pictures: {:?}", h.texts);
+    let (cs, en) = (h.text_rect("Čeština").unwrap(), h.text_rect("English").unwrap());
+    assert!(en.left() > cs.right() && (en.bottom() - cs.bottom()).abs() < 3.0, "columns side by side: {cs:?} {en:?}");
+    // nothing to change the columns, the title or the order
+    for t in ["Add column", "on slides", "Title", "Order"] {
+        assert!(!h.texts.iter().any(|x| x == t), "{t} is for the Songs tab");
+    }
+    // the fields of one row are equally high, as high as its longest text
+    let bg = h.ctx.global_style().visuals.text_edit_bg_color();
+    let mut fields: Vec<eframe::egui::Rect> = h
+        .shapes
+        .iter()
+        .filter_map(|s| match s {
+            eframe::egui::Shape::Rect(r) if r.fill == bg && r.rect.top() > cs.bottom() && r.rect.left() >= cs.left() - 10.0 => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    fields.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
+    assert!(fields.len() >= 4, "{fields:?}");
+    let (row1, row2) = ((fields[0], fields[1]), (fields[2], fields[3]));
+    assert!((row1.0.top() - row1.1.top()).abs() < 1.0 && (row1.0.height() - row1.1.height()).abs() < 1.0, "{row1:?}");
+    assert!((row2.0.height() - row2.1.height()).abs() < 1.0, "{row2:?}");
+    assert!(row1.1.left() > row1.0.right(), "side by side");
+    let five_lines = h.text_rect("jedna\ndvě\ntři\nčtyři\npět").unwrap();
+    assert!(row1.1.height() >= five_lines.height(), "the one-line field is as high as the five lines beside it");
+    assert!(row1.0.height() > row2.0.height() + 20.0, "a row with more text is higher: {row1:?} {row2:?}");
+    // the Songs tab's buttons add rows: one per slide mark
+    let marks: Vec<String> = h.app.settings.marks.iter().map(|m| m.display_name()).collect();
+    for m in &marks {
+        assert!(h.texts.iter().any(|t| t == m), "{m}: {:?}", h.texts);
+    }
+    let bridge = h.text_rect(&crate::i18n::t("mark.B")).unwrap();
+    assert!(bridge.top() > row2.0.bottom(), "under the rows");
+    h.frame(click_at(bridge.center()));
+    let s = item_song(&h);
+    assert_eq!(s.parts.len(), 3);
+    assert_eq!((s.parts[2].code(), s.column_count()), ("B".to_string(), 2), "a row, never a column");
+    let lib = h.app.lib.songs.iter().find(|x| x.id == song.id).unwrap();
+    assert_eq!(lib.parts.len(), 3, "the library song gets the row too");
+    assert!(h.app.service_dirty);
+    // typing into a field (selected, then the edit key) changes the song here and in the library
+    h.frame(vec![]);
+    let chorus = middle_text(&h, "chorus").unwrap().1;
+    h.frame(click_at(chorus.right_center() + eframe::egui::vec2(-1.0, 0.0)));
+    h.frame(key(eframe::egui::Key::E, eframe::egui::Modifiers::CTRL));
+    h.frame(vec![eframe::egui::Event::Text("!".into())]);
+    assert_eq!(item_song(&h).parts[1].translations[0], "chorus!");
+    assert_eq!(h.app.lib.songs.iter().find(|x| x.id == song.id).unwrap().parts[1].translations[0], "chorus!");
+    let on_disk = crate::storage::Library::load().songs.into_iter().find(|x| x.id == song.id).unwrap();
+    assert_eq!(on_disk.parts[1].translations[0], "chorus!", "saved");
+    // a click on a row's code selects the part's first slide
+    h.frame(vec![eframe::egui::Event::Key {
+        key: eframe::egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
+    h.frame(vec![]);
+    let c = h.text_rect("C").unwrap();
+    h.frame(click_at(c.center()));
+    h.frame(vec![]);
+    assert_eq!((h.app.sel_item, h.app.sel_slide), (Some(ItemRef::Service(0)), 1));
+    // its row is marked as selected, the other one not; the live part's code is red
+    let selection = h.ctx.global_style().visuals.selection.bg_fill;
+    let marked = |h: &Harness, code: &str| {
+        let r = h.text_rect(code).unwrap();
+        h.shapes.iter().any(|s| matches!(s, eframe::egui::Shape::Rect(x) if x.fill == selection && x.rect.contains(r.center())))
+    };
+    assert!(marked(&h, "C") && !marked(&h, "V1"));
+    let color = |h: &Harness, code: &str| {
+        let t = h.text_shapes().into_iter().find(|t| t.galley.text() == code).unwrap();
+        let c = t.galley.job.sections[0].format.color;
+        if c == eframe::egui::Color32::PLACEHOLDER { t.fallback_color } else { c }
+    };
+    assert_ne!(color(&h, "C"), crate::app::LIVE_COLOR, "not live yet");
+    h.app.go_live();
+    h.frame(vec![]);
+    assert_eq!(color(&h, "C"), crate::app::LIVE_COLOR);
+    assert_ne!(color(&h, "V1"), crate::app::LIVE_COLOR);
+    // the Songs tab has the song open with unsaved changes: read-only here, and it says why
+    h.app.songs.song = h.app.lib.songs.iter().find(|x| x.id == song.id).unwrap().clone();
+    h.app.songs.dirty = true;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.texts.iter().any(|t| t == &crate::i18n::t("service.song_edited_in_songs")), "{:?}", h.texts);
+    let refren = h.text_rect("refrén").unwrap();
+    h.frame(click_at(refren.center()));
+    h.frame(vec![eframe::egui::Event::Text("X".into())]);
+    assert_eq!(item_song(&h).parts[1].text, "refrén", "locked");
+    let parts = item_song(&h).parts.len();
+    let bridge = h.text_rect(&crate::i18n::t("mark.B")).unwrap();
+    h.frame(click_at(bridge.center()));
+    assert_eq!(item_song(&h).parts.len(), parts, "no rows added while locked");
+    // saved there: editable again, and the Songs tab follows an edit made here
+    h.app.songs.dirty = false;
+    h.frame(vec![]);
+    assert!(!h.texts.iter().any(|t| t == &crate::i18n::t("service.song_edited_in_songs")));
+    h.frame(vec![]);
+    let bridge = h.text_rect(&crate::i18n::t("mark.B")).unwrap();
+    h.frame(click_at(bridge.center()));
+    assert_eq!(item_song(&h).parts.len(), parts + 1);
+    assert_eq!(h.app.songs.song.parts.len(), parts + 1);
+    // not in the library: read-only
+    h.app.lib.delete_song(&song.id).unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.texts.iter().any(|t| t == &crate::i18n::t("service.song_not_saved")), "{:?}", h.texts);
+    let bridge = h.text_rect(&crate::i18n::t("mark.B")).unwrap();
+    h.frame(click_at(bridge.center()));
+    assert_eq!(item_song(&h).parts.len(), parts + 1);
+}
+
+#[test]
+fn a_song_items_picture_is_under_the_middle_column_and_previews_on_its_button() {
+    let mut h = Harness::new();
+    two_column_song_in_service(&mut h);
+    let no_picture = h.pictures().len();
+    assert!(h.texts.iter().any(|t| t == "🖼 Choose picture…"), "{:?}", h.texts);
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-home");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("item-picture.png");
+    std::fs::write(&file, png_bytes(255)).unwrap();
+    let pic = crate::app::App::background_picture(&file).unwrap();
+    let id = h.app.service.items[0].id.clone();
+    h.app.set_background(&crate::app::backgrounds::BackgroundTarget::Item(id), Some(pic)).unwrap();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let pictures = h.pictures();
+    // the preview on the button, the picture (and the item list's slide preview)
+    assert!(pictures.len() >= no_picture + 2, "{pictures:?}");
+    // the button shows a small preview instead of the icon
+    let change = h.text_rect("Change picture…").expect("the button");
+    assert!(!h.texts.iter().any(|t| t == "🖼 Change picture…"));
+    let preview = pictures.iter().find(|r| (r.height() - crate::app::backgrounds::PREVIEW_H).abs() < 0.5).expect("a preview");
+    assert!(preview.right() <= change.left() + 1.0 && (preview.center().y - change.center().y).abs() < 6.0, "{preview:?} {change:?}");
+    // the picture, slightly blurred, under the rows and columns of the song's text
+    let textured = textured_shapes(&h);
+    let preview_tex = textured.iter().find(|(_, r, _)| (r.height() - crate::app::backgrounds::PREVIEW_H).abs() < 0.5).unwrap().2;
+    let (big_at, big, big_tex) = *textured.iter().max_by(|a, b| a.1.width().total_cmp(&b.1.width())).unwrap();
+    assert_ne!(big_tex, preview_tex, "a blurred copy, not the sharp picture of the button");
+    let english = h.text_rect("English").unwrap();
+    let bridge = h.text_rect(&crate::i18n::t("mark.B")).unwrap();
+    for t in ["Čeština", "English", "refrén", "chorus", "one"] {
+        // in the middle column (the item list on the left shows the slide texts too)
+        let (text_at, r) = middle_text(&h, t).unwrap_or_else(|| panic!("{t}"));
+        assert!(big.expand(1.0).contains_rect(r), "{t}: {r:?} not on the picture {big:?}");
+        assert!(big_at < text_at, "{t}: the picture is painted under the text");
+    }
+    assert!(big.width() > 300.0 && big.right() >= english.right() - 1.0, "{big:?}");
+    assert!(big.bottom() <= bridge.top() + 1.0, "not under the Add buttons: {big:?} {bridge:?}");
+    assert_eq!(textured.iter().filter(|(_, r, _)| r.width() > 100.0).count(), 1, "no second picture below the rows");
+    // a veil between the picture and the texts keeps them readable
+    let first_text = h.shapes.iter().position(|s| matches!(s, eframe::egui::Shape::Text(x) if x.galley.text() == "Čeština")).unwrap();
+    let veil = h.shapes[big_at + 1..first_text]
+        .iter()
+        .any(|s| matches!(s, eframe::egui::Shape::Rect(x) if x.rect.expand(1.0).contains_rect(big) && (100..=235).contains(&x.fill.a())));
+    assert!(veil, "a semi-transparent veil over the picture");
+    // each text field keeps its own background (rows and columns stay recognisable)
+    for t in ["refrén", "chorus", "one"] {
+        let r = middle_text(&h, t).unwrap().1;
+        let field = h.shapes[big_at + 1..].iter().any(
+            |s| matches!(s, eframe::egui::Shape::Rect(x) if x.rect.contains_rect(r) && x.rect.width() < big.width() && x.fill.a() > 0),
+        );
+        assert!(field, "{t}: a field background over the picture");
+    }
+    // the service's own picture: a preview on its button too
+    let pic = crate::app::App::background_picture(&file).unwrap();
+    h.app.set_background(&crate::app::backgrounds::BackgroundTarget::Service, Some(pic)).unwrap();
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    let previews = h.pictures().iter().filter(|r| (r.height() - crate::app::backgrounds::PREVIEW_H).abs() < 0.5).count();
+    assert_eq!(previews, 2, "service and item buttons");
+}
+
+#[test]
+fn add_icons_are_blue() {
+    let mut h = Harness::new();
+    two_column_song_in_service(&mut h);
+    let plus: Vec<_> = h.text_shapes().into_iter().filter(|t| t.galley.text() == "➕").collect();
+    // Song, Design, Text, Image, Video and the 7 row buttons
+    assert!(plus.len() >= 12, "{}", plus.len());
+    for t in plus {
+        let color = t.override_text_color.unwrap_or_else(|| {
+            let c = t.galley.job.sections[0].format.color;
+            if c == eframe::egui::Color32::PLACEHOLDER { t.fallback_color } else { c }
+        });
+        assert_eq!(color, crate::app::ADD_COLOR, "{t:?}");
+    }
+    assert_eq!(crate::app::ADD_COLOR, eframe::egui::Color32::from_rgb(66, 150, 255), "blue");
+    // the Add to service buttons of the other tabs
+    for tab in [crate::app::Tab::Songs, crate::app::Tab::Designer] {
+        h.app.tab = tab;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let add = h.text_shapes().into_iter().filter(|t| t.galley.text() == "➕").count();
+        assert!(add > 0, "{tab:?}");
+    }
+}
+
+#[test]
+fn a_new_song_has_a_czech_and_an_english_column() {
+    let mut h = Harness::new();
+    h.app.tab = crate::app::Tab::Songs;
+    h.app.songs.dirty = false;
+    h.app.request(crate::app::Then::NewSong);
+    h.frame(vec![]);
+    let names: Vec<&str> = h.app.songs.song.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Čeština", "English"]);
+    assert!(h.app.songs.song.columns.iter().all(|c| c.show));
+    h.frame(vec![]);
+    assert!(h.texts.iter().any(|t| t == "Čeština") && h.texts.iter().any(|t| t == "English"), "{:?}", h.texts);
+}
+
+#[test]
+fn the_bible_items_search_is_above_the_verse_shown_now() {
+    use crate::app::ItemRef;
+    use eframe::egui::{Key, Modifiers};
+    let mut h = Harness::new();
+    let (en, en2, cs) = bible_pair(&mut h);
+    h.app.bible.query = "Genesis 1:1-2".into();
+    h.app.run_bible_search();
+    let p = h.app.bible_selected_passage().unwrap();
+    h.app.add_to_service(ItemKind::Bible(p));
+    h.app.tab = crate::app::Tab::Service;
+    h.app.settings.live_follows_selection = false;
+    let r = ItemRef::Service(0);
+    h.app.select(r, 0);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let (query, results) = (h.app.bible.query.clone(), h.app.bible.results.clone());
+    // the field in the upper right part, straight above the verse shown now
+    let hint = crate::i18n::t("bible.search_hint");
+    let field = h.text_rect(&hint).unwrap_or_else(|| panic!("{:?}", h.texts));
+    let now = h.text_rect("Genesis 1:1").unwrap();
+    let translations = h.text_rect("Bible translation").unwrap();
+    assert!(field.left() > translations.right(), "right of the translations");
+    assert!(field.bottom() < now.top() && now.top() - field.bottom() < 60.0, "above the verse shown now: {field:?} {now:?}");
+    assert!(h.text_rect("🔍 Search").is_some());
+    // a reference opens its chapter and marks the verse; nothing goes live
+    let live = h.app.live.clone();
+    assert_eq!(h.app.bible_item_search(r, "Genesis 1:3").unwrap(), "Genesis 1:3");
+    assert_eq!(h.app.bible_nav.found, Some((1, 1, 3)));
+    assert_eq!((h.app.bible_nav.book, h.app.bible_nav.chapter), (Some(1), Some(1)));
+    assert_eq!(h.app.live, live);
+    // words: the verses found, in the item's translations
+    let found = h.app.bible_item_search(r, "light").unwrap();
+    assert!(found.contains("Genesis 1:3") && found.contains("Let there be light"), "{found}");
+    // (the test bible has these verses in Genesis 1, Genesis 2 and James 1)
+    assert_eq!(h.app.bible_nav.hits.len(), 3, "{found:?}");
+    assert_eq!(h.app.bible_nav.hits[0].0, (1, 1, 3));
+    assert!(h.app.bible_item_search(r, "nosuchwordanywhere").unwrap().contains("Nothing found"));
+    // the Bible tab's search is not touched
+    assert_eq!((h.app.bible.query.as_str(), h.app.bible.results.len()), (query.as_str(), results.len()));
+    // typed: Ctrl+F focuses it (the tab stays), Enter searches
+    h.frame(key(Key::F, Modifiers::COMMAND));
+    h.frame(vec![]);
+    assert_eq!(h.app.tab, crate::app::Tab::Service);
+    h.app.bible_nav.search.clear();
+    h.frame(vec![eframe::egui::Event::Text("Gen 1:2".into())]);
+    assert_eq!(h.app.bible_nav.search, "Gen 1:2");
+    h.frame(key(Key::Enter, Modifiers::NONE));
+    h.frame(vec![]);
+    assert_eq!(h.app.bible_nav.found, Some((1, 1, 2)));
+    assert!(h.texts.iter().any(|t| t == "Genesis 1:2"), "{:?}", h.texts);
+    // a found verse in the list opens it
+    h.app.bible_item_search(r, "light").unwrap();
+    h.frame(vec![]);
+    let hit = h.text_shapes().into_iter().find(|t| t.galley.text().starts_with("Genesis 1:3  ")).map(|t| t.visual_bounding_rect()).unwrap();
+    h.frame(click_at(hit.center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.bible_nav.found, Some((1, 1, 3)));
+    // the command does the same
+    let ctx = h.ctx.clone();
+    let args = crate::remote::parse_line("bible-item search=\"Genesis 1:2\"").unwrap().1;
+    assert_eq!(h.app.run_command("bible-item", &args, &ctx).unwrap(), "Genesis 1:2");
+    assert_eq!(h.app.bible_nav.found, Some((1, 1, 2)));
+    // elsewhere in the Service tab Ctrl+F still goes to the songs
+    h.app.service.items.push(ServiceItem::new(ItemKind::Text { title: "T".into(), text: "t".into() }));
+    h.app.select(ItemRef::Service(1), 0);
+    h.frame(vec![]);
+    h.frame(key(Key::F, Modifiers::COMMAND));
+    assert_eq!(h.app.tab, crate::app::Tab::Songs);
+    for b in [en, en2, cs] {
+        crate::bible::Bible::delete(&b.meta.id);
+    }
+}
+
+#[test]
+fn an_old_copy_of_a_song_in_the_service_never_overwrites_the_library_song() {
+    // the service was saved; then the song got a new verse in the Songs tab (the service was
+    // not open, so its copy stayed old)
+    let mut h = Harness::new();
+    let old = two_column_song_in_service(&mut h);
+    let mut newer = old.clone();
+    newer.parts.push(SongPart { tag: "V".into(), number: 2, text: "new verse".into(), translations: vec!["new".into()] });
+    h.app.lib.save_song(&newer).unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.texts.iter().any(|t| t == &crate::i18n::t("service.song_differs")), "{:?}", h.texts);
+    // typing and the Add buttons do nothing to it
+    let refren = h.text_rect("refrén").unwrap();
+    h.frame(click_at(refren.center()));
+    h.frame(vec![eframe::egui::Event::Text("X".into())]);
+    let bridge = h.text_rect(&crate::i18n::t("mark.B")).unwrap();
+    h.frame(click_at(bridge.center()));
+    assert_eq!(item_song(&h), old);
+    assert_eq!(h.app.lib.songs.iter().find(|s| s.id == old.id).unwrap(), &newer, "the library keeps the newer song");
+    // the command refuses it too, until update=true
+    let ctx = h.ctx.clone();
+    h.app.sel_item = Some(crate::app::ItemRef::Service(0));
+    let args = crate::remote::parse_line("song-item row=1 x").unwrap().1;
+    assert!(h.app.run_command("song-item", &args, &ctx).unwrap_err().contains("differs"));
+    // "Update from the library": the newer song, editable again
+    let update = h.text_rect(&format!("⟳ {}", crate::i18n::t("service.song_update"))).unwrap();
+    h.frame(click_at(update.center()));
+    h.frame(vec![]);
+    assert_eq!(item_song(&h), newer);
+    assert!(h.texts.iter().any(|t| t == "new verse"));
+    assert!(!h.texts.iter().any(|t| t == &crate::i18n::t("service.song_differs")));
+    let args = crate::remote::parse_line("song-item row=3 column=2 changed").unwrap().1;
+    h.app.run_command("song-item", &args, &ctx).unwrap();
+    let lib = h.app.lib.songs.iter().find(|s| s.id == old.id).unwrap();
+    assert_eq!((lib.parts.len(), lib.parts[2].text.as_str(), lib.parts[2].translations[0].as_str()), (3, "new verse", "changed"));
+    // the same through the command's update=true
+    h.app.lib.save_song(&old).unwrap();
+    let args = crate::remote::parse_line("song-item update=true").unwrap().1;
+    h.app.run_command("song-item", &args, &ctx).unwrap();
+    assert_eq!(item_song(&h), old);
+}
+
+#[test]
+fn a_short_word_in_the_bible_items_search_stops_at_the_limit() {
+    use crate::app::ItemRef;
+    let mut h = Harness::new();
+    let words: Vec<String> = (1..=150).map(|i| format!("and verse {i}")).collect();
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let b = test_bible("Many verses", &refs);
+    h.app.bible.bibles = crate::bible::list_bibles();
+    h.app.bible.current = Some(b.clone());
+    h.app.bible.query = "Genesis 1:1".into();
+    h.app.run_bible_search();
+    let p = h.app.bible_selected_passage().unwrap();
+    h.app.add_to_service(ItemKind::Bible(p));
+    let found = h.app.bible_item_search(ItemRef::Service(0), "a").unwrap();
+    assert_eq!(h.app.bible_nav.hits.len(), crate::app::bible_item::SEARCH_LIMIT);
+    assert!(found.starts_with("Found more than 100 verses"), "{}", found.lines().next().unwrap());
+    crate::bible::Bible::delete(&b.meta.id);
+}
+
+/// Where text `t` was drawn right of the Service tab's item list: its place in the paint order
+/// and its rect.
+fn middle_text(h: &Harness, t: &str) -> Option<(usize, eframe::egui::Rect)> {
+    h.shapes.iter().enumerate().find_map(|(i, s)| match s {
+        eframe::egui::Shape::Text(x) if x.galley.text() == t && x.visual_bounding_rect().left() > 250.0 => {
+            Some((i, x.visual_bounding_rect()))
+        }
+        _ => None,
+    })
+}
+
+/// Pictures drawn in the last frame: their place in the paint order, their rect and texture.
+fn textured_shapes(h: &Harness) -> Vec<(usize, eframe::egui::Rect, eframe::egui::TextureId)> {
+    use eframe::egui::{Shape, TextureId};
+    h.shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s {
+            Shape::Mesh(m) if m.texture_id != TextureId::default() => Some((i, m.calc_bounds(), m.texture_id)),
+            Shape::Rect(r) => {
+                r.brush.as_ref().filter(|b| b.fill_texture_id != TextureId::default()).map(|b| (i, r.rect, b.fill_texture_id))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_background_picture_is_blurred() {
+    let mut img = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 255]));
+    for y in 0..64 {
+        for x in 32..64 {
+            img.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+        }
+    }
+    let out = crate::render::blurred(&image::DynamicImage::ImageRgba8(img));
+    assert!(out.width() > 4 && out.height() > 4);
+    let y = out.height() / 2;
+    let mids = (0..out.width()).filter(|&x| (40..=215).contains(&out.get_pixel(x, y)[0])).count();
+    assert!(mids >= 2, "a sharp edge becomes a soft gradient: {:?}", (0..out.width()).map(|x| out.get_pixel(x, y)[0]).collect::<Vec<_>>());
+    assert!(out.get_pixel(0, y)[0] < 40 && out.get_pixel(out.width() - 1, y)[0] > 215, "the colours stay");
+    assert!(out.pixels().all(|p| p[3] == 255), "opaque stays opaque");
+}
+
+#[test]
+fn settings_section_buttons_have_borders() {
+    use crate::app::Tab;
+    let mut h = Harness::new();
+    h.app.tab = Tab::Settings;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    for l in ["General", "Text slides", "Alerts", "Bible", "Slide marks & keyboard shortcuts", "Advanced"] {
+        let label = h.text_rect_left_of(l, 250.0).unwrap_or_else(|| panic!("{l}"));
+        let framed = h.shapes.iter().any(|s| {
+            matches!(s, eframe::egui::Shape::Rect(r)
+                if r.rect.contains_rect(label) && r.rect.width() < 260.0 && r.rect.height() < 60.0
+                    && r.stroke.width >= 1.0 && r.stroke.color.a() > 0)
+        });
+        assert!(framed, "{l}: a visible border");
+    }
+}
+
+#[test]
+fn scroll_bars_are_always_shown() {
+    use crate::app::{SettingsSection, Tab};
+    let mut h = Harness::new();
+    let scroll = h.ctx.global_style().spacing.scroll;
+    assert!(scroll.dormant_handle_opacity > 0.0 && scroll.dormant_background_opacity > 0.0, "{scroll:?}");
+    assert!(scroll.allocated_width() > 0.0 || scroll.floating_width >= 2.0, "at least narrow: {scroll:?}");
+    // a long settings section shows its scroll bar without the pointer over it
+    h.app.tab = Tab::Settings;
+    h.app.settings_section = SettingsSection::Marks;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let bar = h.shapes.iter().any(|s| {
+        matches!(s, eframe::egui::Shape::Rect(r)
+            if r.rect.width() >= 1.0 && r.rect.width() <= 12.0 && r.rect.height() >= 20.0 && r.rect.right() > 1300.0 && r.fill.a() > 0)
+    });
+    assert!(bar, "a scroll handle is drawn");
+    // the dark / light switch keeps them
+    h.app.settings.dark_mode = false;
+    crate::app::App::apply_style(&h.ctx, &h.app.settings);
+    assert!(h.ctx.global_style().spacing.scroll.dormant_handle_opacity > 0.0);
+}
+
+#[test]
+fn the_bible_reference_is_shown_by_default() {
+    use crate::app::{SettingsSection, Tab};
+    assert!(crate::settings::Settings::default().show_bible_reference);
+    let mut h = Harness::new();
+    assert!(h.app.settings.show_bible_reference);
+    h.app.tab = Tab::Settings;
+    h.app.settings_section = SettingsSection::TextSlides;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let check = h.text_rect("Bible: show the reference").expect("the checkbox");
+    h.frame(click_at(check.center()));
+    h.frame(vec![]);
+    assert!(!h.app.settings.show_bible_reference, "it was checked: a click unchecks it");
+    h.frame(click_at(check.center()));
+    h.frame(vec![]);
+    assert!(h.app.settings.show_bible_reference);
+}
+
+#[test]
+fn a_chosen_bible_shows_that_it_is_being_imported() {
+    use crate::app::files::{Pending, Purpose};
+    let mut h = Harness::new();
+    for b in crate::bible::list_bibles().iter().filter(|b| b.name == "Dialog Bible") {
+        crate::bible::Bible::delete(&b.id);
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-home/dialog-bible");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("dialog-bible.xml");
+    std::fs::write(
+        &file,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<XMLBIBLE biblename="Dialog Bible"><INFORMATION><title>Dialog Bible</title><identifier>DLG</identifier><language>en</language></INFORMATION>
+<BIBLEBOOK bnumber="1"><CHAPTER cnumber="1"><VERS vnumber="1">In the beginning.</VERS></CHAPTER></BIBLEBOOK></XMLBIBLE>"#,
+    )
+    .unwrap();
+    let (pending, _tx) = Pending::answered(Purpose::ImportBible, Some(vec![file.clone()]));
+    h.app.file_dialog = Some(pending);
+    h.frame(vec![]);
+    let status = crate::i18n::tf("file.busy_bible", &[("file", "dialog-bible.xml")]);
+    assert!(h.texts.iter().any(|s| s == &status), "{status}: {:?}", h.texts);
+    assert!(!h.texts.iter().any(|s| s == &crate::i18n::t("file.dialog_open")));
+    assert!(!crate::bible::list_bibles().iter().any(|b| b.name == "Dialog Bible"), "not imported yet");
+    // then it is imported in the background (the window keeps drawing)
+    wait_for(&mut h, |_h| crate::bible::list_bibles().iter().any(|b| b.name == "Dialog Bible"));
+    assert!(h.app.bible.current.as_ref().is_some_and(|b| b.meta.name == "Dialog Bible"), "the imported bible is chosen");
+    h.frame(vec![]);
+    assert!(!h.texts.iter().any(|s| s == &status));
+    // several files: the first one and how many more; a cancelled dialog shows nothing
+    let other = dir.join("b.cho");
+    std::fs::write(&other, "{title: B}").unwrap();
+    let (pending, _tx) = Pending::answered(Purpose::ImportSongs, Some(vec![other.clone(), other.clone(), other]));
+    h.app.file_dialog = Some(pending);
+    h.frame(vec![]);
+    let more = crate::i18n::tf("file.busy_more", &[("file", "b.cho"), ("n", "2")]);
+    let status = crate::i18n::tf("file.busy_import", &[("file", &more)]);
+    assert!(h.texts.iter().any(|s| s == &status), "{status}: {:?}", h.texts);
+    h.frame(vec![]);
+    let (pending, _tx) = Pending::answered(Purpose::OpenService, Some(vec![]));
+    h.app.file_dialog = Some(pending);
+    h.frame(vec![]);
+    assert!(h.app.file_dialog.is_none());
+    assert!(!h.texts.iter().any(|s| s.ends_with('…') && s.contains("b.cho")), "{:?}", h.texts);
+    // the other kinds of work say what they do
+    for (key, text) in [("file.busy_open", "Opening"), ("file.busy_save", "Saving"), ("file.busy_picture", "picture")] {
+        assert!(crate::i18n::tf(key, &[("file", "x")]).contains(text), "{key}");
+    }
+    for b in crate::bible::list_bibles().iter().filter(|b| b.name == "Dialog Bible") {
+        crate::bible::Bible::delete(&b.id);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn settings_section_buttons_stay_put_under_the_pointer() {
+    use crate::app::Tab;
+    let mut h = Harness::new();
+    h.app.tab = Tab::Settings;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let labels = ["General", "Text slides", "Alerts", "Bible", "Slide marks & keyboard shortcuts", "Advanced"];
+    let layout = |h: &Harness| -> Vec<(eframe::egui::Rect, eframe::egui::Rect)> {
+        labels
+            .iter()
+            .map(|l| {
+                let label = h.text_rect_left_of(l, 250.0).unwrap_or_else(|| panic!("{l}"));
+                let frame = h
+                    .shapes
+                    .iter()
+                    .find_map(|s| match s {
+                        eframe::egui::Shape::Rect(r)
+                            if r.rect.contains_rect(label) && r.rect.width() < 260.0 && r.rect.height() < 80.0 && r.stroke.width >= 1.0 =>
+                        {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{l}: its frame"));
+                (label, frame)
+            })
+            .collect()
+    };
+    let still = layout(&h);
+    for (i, (label, _)) in still.iter().enumerate() {
+        h.frame(vec![eframe::egui::Event::PointerMoved(label.center())]);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let now = layout(&h);
+        for (j, ((a, fa), (b, fb))) in still.iter().zip(&now).enumerate() {
+            let same = |x: &eframe::egui::Rect, y: &eframe::egui::Rect| (x.min - y.min).length() < 0.01 && (x.max - y.max).length() < 0.01;
+            assert!(same(a, b) && same(fa, fb), "pointer over {}: {} moved {a:?}/{fa:?} -> {b:?}/{fb:?}", labels[i], labels[j]);
+        }
+    }
+}
+
+#[test]
+fn service_song_cells_are_selected_then_edited_with_the_edit_key() {
+    use crate::shortcuts::{Action, KeyBinding};
+    use eframe::egui::{Event, Key, Modifiers};
+    let mut h = Harness::new();
+    let song = two_column_song_in_service(&mut h);
+    let ctrl_shift = Modifiers { ctrl: true, shift: true, command: true, ..Default::default() };
+    assert_eq!(Action::EditCell.defaults(), vec![KeyBinding::ctrl(Key::E)]);
+    assert_eq!(Action::CopyCell.defaults(), vec![KeyBinding::ctrl_shift(Key::C)]);
+    let sc = crate::shortcuts::Shortcuts::default();
+    for a in [Action::EditCell, Action::CopyCell] {
+        for b in sc.bindings(a) {
+            assert!(sc.conflicts(&b, a).is_empty(), "{a:?} {b}");
+        }
+    }
+    // the buttons do what the keys do
+    for b in [crate::i18n::t("service.edit_cell"), crate::i18n::t("service.copy_cell")] {
+        assert!(h.texts.iter().any(|t| t.contains(&b)), "{b}: {:?}", h.texts);
+    }
+    // nothing selected: the keys only say so
+    assert_eq!(h.app.service_cell, None);
+    h.frame(key(Key::E, Modifiers::CTRL));
+    assert!(!h.app.service_cell_editing);
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), Some(crate::i18n::t("service.no_cell")));
+    h.frame(key(Key::C, ctrl_shift));
+    assert!(h.copied.is_empty());
+    // a click selects a cell (framed); typing changes nothing
+    let chorus = middle_text(&h, "chorus").unwrap().1;
+    h.frame(click_at(chorus.center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.service_cell, Some((1, 1)));
+    let sel = h.ctx.global_style().visuals.selection.stroke.color;
+    let framed = h.shapes.iter().any(
+        |s| matches!(s, eframe::egui::Shape::Rect(r) if r.rect.contains_rect(chorus) && r.stroke.width >= 2.0 && r.stroke.color == sel),
+    );
+    assert!(framed, "the selected cell has a frame");
+    let (sel_item, sel_slide, live) = (h.app.sel_item, h.app.sel_slide, h.app.live_pos);
+    h.frame(vec![Event::Text("X".into())]);
+    assert_eq!(item_song(&h).parts[1].translations[0], "chorus", "read-only until the edit key");
+    assert_eq!((h.app.sel_item, h.app.sel_slide, h.app.live_pos), (sel_item, sel_slide, live), "a cell click leaves the slides alone");
+    // Ctrl+Shift+C copies its text
+    h.frame(key(Key::C, ctrl_shift));
+    assert_eq!(h.copied, vec!["chorus".to_string()]);
+    assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains("chorus")));
+    // the edit key: typing goes into the cell (at its end), and through to the library
+    h.frame(key(Key::E, Modifiers::CTRL));
+    assert!(h.app.service_cell_editing);
+    h.frame(vec![]);
+    h.frame(vec![Event::Text("!".into())]);
+    assert_eq!(item_song(&h).parts[1].translations[0], "chorus!");
+    let on_disk = crate::storage::Library::load().songs.into_iter().find(|x| x.id == song.id).unwrap();
+    assert_eq!(on_disk.parts[1].translations[0], "chorus!");
+    // Esc ends editing
+    h.frame(key(Key::Escape, Modifiers::NONE));
+    h.frame(vec![]);
+    assert!(!h.app.service_cell_editing);
+    h.frame(vec![Event::Text("?".into())]);
+    assert_eq!(item_song(&h).parts[1].translations[0], "chorus!");
+    // the edit key again turns it on and off
+    h.frame(key(Key::E, Modifiers::CTRL));
+    assert!(h.app.service_cell_editing);
+    h.frame(key(Key::E, Modifiers::CTRL));
+    h.frame(vec![]);
+    assert!(!h.app.service_cell_editing);
+    // the copy works in another cell, also the five lines of the first one
+    let jedna = middle_text(&h, "jedna\ndvě\ntři\nčtyři\npět").unwrap().1;
+    h.frame(click_at(jedna.center()));
+    h.frame(key(Key::C, ctrl_shift));
+    assert_eq!((h.app.service_cell, h.copied.clone()), (Some((0, 0)), vec!["jedna\ndvě\ntři\nčtyři\npět".to_string()]));
+    // locked (the library has a newer song): the edit key tells why, nothing becomes editable
+    let mut newer = item_song(&h);
+    newer.parts[0].text = "newer".into();
+    h.app.lib.save_song(&newer).unwrap();
+    h.frame(vec![]);
+    h.frame(key(Key::E, Modifiers::CTRL));
+    assert!(!h.app.service_cell_editing);
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), Some(crate::i18n::t("service.song_differs")));
+    h.frame(key(Key::C, ctrl_shift));
+    assert_eq!(h.copied, vec!["jedna\ndvě\ntři\nčtyři\npět".to_string()], "copying works on a locked song");
+    // listed in Settings › Slide marks & keyboard shortcuts; old settings get the keys
+    h.app.tab = crate::app::Tab::Settings;
+    h.app.settings_section = crate::app::SettingsSection::Marks;
+    h.frame_with(tall());
+    h.frame_with(tall());
+    for a in [Action::EditCell, Action::CopyCell] {
+        assert!(h.texts.iter().any(|t| t == &crate::i18n::t(&a.label_key())), "{a:?}");
+    }
+    let mut old = crate::settings::Settings::default();
+    old.shortcuts.map.remove(&Action::EditCell);
+    old.shortcuts.map.remove(&Action::CopyCell);
+    old.upgrade_shortcuts();
+    assert_eq!(old.shortcuts.bindings(Action::EditCell), Action::EditCell.defaults());
+    assert!(old.shortcuts.map.contains_key(&Action::CopyCell));
+}
+
+/// Draws frames until `done` (a background job), at most 20 s.
+fn wait_for(h: &mut Harness, done: impl Fn(&Harness) -> bool) {
+    let start = std::time::Instant::now();
+    while !done(h) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "timed out");
+        h.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn commands_are_answered_without_drawing_the_window() {
+    let h = Harness::new();
+    let sender = h.app.remote_sender(&h.ctx);
+    let call = std::thread::spawn(move || sender.call("status", serde_json::Map::new(), std::time::Duration::from_secs(10)));
+    let mut h = h;
+    let start = std::time::Instant::now();
+    while !call.is_finished() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "no answer without a frame");
+        // what eframe runs while the window is minimized: no ui pass
+        h.app.logic_tick(&h.ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let answer = call.join().unwrap().unwrap();
+    assert!(answer.contains("live"), "{answer}");
+}
+
+/// A file of `size` bytes that takes no room on the disk (sparse).
+fn sparse_file(name: &str, size: u64) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-home/big-files");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    let f = std::fs::File::create(&path).unwrap();
+    f.set_len(size).unwrap();
+    path
+}
+
+#[test]
+fn files_too_big_are_refused_before_they_are_read() {
+    test_home();
+    use crate::storage::{MAX_DOCUMENT, MAX_PICTURE, human_size};
+    assert_eq!((MAX_DOCUMENT, MAX_PICTURE), (256 << 20, 64 << 20));
+    let too_big = |name: &str, size: u64, max: u64| {
+        crate::i18n::tf("file.too_big", &[("file", name), ("size", &human_size(size)), ("max", &human_size(max))])
+    };
+    let start = std::time::Instant::now();
+    let bible = sparse_file("big.xml", 300 << 20);
+    assert_eq!(crate::bible::import_file(&bible).unwrap_err(), too_big("big.xml", 300 << 20, MAX_DOCUMENT));
+    assert_eq!(crate::bible::import_file_with_progress(&bible, &|_, _| {}).unwrap_err(), too_big("big.xml", 300 << 20, MAX_DOCUMENT));
+    let song = sparse_file("big.cho", 300 << 20);
+    assert_eq!(formats::import_song_file(&song).unwrap_err(), too_big("big.cho", 300 << 20, MAX_DOCUMENT));
+    let picture = sparse_file("big.png", 100 << 20);
+    assert_eq!(formats::read_image_file(&picture).unwrap_err(), too_big("big.png", 100 << 20, MAX_PICTURE));
+    assert_eq!(crate::storage::read_limited(&song, MAX_DOCUMENT).unwrap_err(), too_big("big.cho", 300 << 20, MAX_DOCUMENT));
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "refused without reading: {:?}", start.elapsed());
+    // a small one is read
+    let small = sparse_file("small.txt", 10);
+    assert_eq!(crate::storage::read_limited(&small, MAX_DOCUMENT).unwrap(), vec![0u8; 10]);
+    assert_eq!(human_size(300 << 20), "315 MB");
+    assert_eq!(human_size(1500), "1.5 kB");
+    let _ = std::fs::remove_dir_all(bible.parent().unwrap());
+}
+
+#[test]
+fn services_with_big_media_open_and_save_part_by_part() {
+    test_home();
+    // a service whose media is bigger than a picture may be: copied, not refused
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-home/big-media");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let media: Vec<u8> = (0..(crate::storage::MAX_PICTURE as usize + 4096)).map(|i| (i % 251) as u8).collect();
+    let name = crate::storage::store_media_bytes(&media, "mp4").unwrap();
+    let mut service = Service::default();
+    service.items.push(ServiceItem::new(ItemKind::Video(Video {
+        title: "Big".into(),
+        media: name.clone(),
+        poster: None,
+        duration: 0.0,
+        looped: false,
+        muted: false,
+    })));
+    let file = dir.join("big.ohsvc");
+    formats::save_service(&file, &service).unwrap();
+    std::fs::remove_file(crate::storage::media_path(&name)).unwrap();
+    let back = formats::load_service(&file).unwrap();
+    assert_eq!(back.items.len(), 1);
+    assert_eq!(std::fs::read(crate::storage::media_path(&name)).unwrap(), media, "the media came back whole");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bibles_are_read_part_by_part_with_progress() {
+    test_home();
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-home/progress");
+    std::fs::create_dir_all(&dir).unwrap();
+    let verses: String = (1..=3000).map(|v| format!("<VERS vnumber=\"{v}\">Verse number {v} of the progress test bible.</VERS>")).collect();
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><XMLBIBLE biblename="Progress"><INFORMATION><title>Progress</title><language>en</language></INFORMATION><BIBLEBOOK bnumber="1"><CHAPTER cnumber="1">{verses}</CHAPTER></BIBLEBOOK></XMLBIBLE>"#
+    );
+    let file = dir.join("progress.xml");
+    std::fs::write(&file, &xml).unwrap();
+    let calls = std::cell::RefCell::new(Vec::new());
+    let b = crate::bible::import_file_with_progress(&file, &|read, total| calls.borrow_mut().push((read, total))).unwrap();
+    assert_eq!(b.verse_count(), 3000);
+    let calls = calls.into_inner();
+    assert!(calls.len() >= 3, "part by part: {}", calls.len());
+    assert!(calls.windows(2).all(|w| w[0].0 <= w[1].0), "never backwards");
+    assert_eq!(calls.last().copied(), Some((xml.len() as u64, xml.len() as u64)));
+    assert_eq!(crate::i18n::tf("bible.import_progress", &[("file", "kjv.xml"), ("percent", "45")]), "Importing the bible kjv.xml… 45 %");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn import_bible_command_imports_in_the_background() {
+    let mut h = Harness::new();
+    for b in crate::bible::list_bibles().iter().filter(|b| b.name == "Command Bible") {
+        crate::bible::Bible::delete(&b.id);
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-home/import-bible");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("command.xml");
+    std::fs::write(
+        &file,
+        r#"<?xml version="1.0"?><XMLBIBLE biblename="Command Bible"><INFORMATION><title>Command Bible</title><language>en</language></INFORMATION><BIBLEBOOK bnumber="1"><CHAPTER cnumber="1"><VERS vnumber="1">In the beginning.</VERS></CHAPTER></BIBLEBOOK></XMLBIBLE>"#,
+    )
+    .unwrap();
+    let out = cmd(&mut h, &format!("import-bible '{}'", file.display())).unwrap();
+    assert!(out.contains("command.xml"), "{out}");
+    wait_for(&mut h, |h| h.app.bible.bibles.iter().any(|b| b.name == "Command Bible"));
+    assert!(cmd(&mut h, "list-bibles").unwrap().contains("Command Bible"));
+    assert!(cmd(&mut h, "import-bible /no/such/bible.xml").is_err());
+    let big = sparse_file("huge.xml", 300 << 20);
+    assert!(cmd(&mut h, &format!("import-bible '{}'", big.display())).unwrap_err().contains("huge.xml"));
+    assert!(crate::remote::spec("import-bible").is_some_and(|s| s.params.iter().any(|p| p.name == "file" && p.required)));
+    for b in crate::bible::list_bibles().iter().filter(|b| b.name == "Command Bible") {
+        crate::bible::Bible::delete(&b.id);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(big.parent().unwrap());
+}
+
+#[test]
+fn the_code_is_split_by_topic_and_has_no_compatibility_code() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lines = std::fs::read_to_string(root.join("src/app/mod.rs")).unwrap().lines().count();
+    assert!(lines < 2000, "src/app/mod.rs has {lines} lines");
+    for f in ["src/app/file_ops.rs", "src/app/dialogs.rs", "src/app/output_window.rs"] {
+        assert!(root.join(f).is_file(), "{f}");
+    }
+    let mut sources = Vec::new();
+    for dir in ["src", "src/app", "src/remote", "web/src"] {
+        for e in std::fs::read_dir(root.join(dir)).unwrap().flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("tests.rs") {
+                sources.push((p.clone(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    for gone in ["old_defaults", "fill_missing_languages", "languages_filled", "fn from_json", "KEY_V1", "import_v1", "fn add_song_row"] {
+        for (p, src) in &sources {
+            assert!(!src.contains(gone), "{gone} in {}", p.display());
+        }
+    }
+    // the song rows are one piece of code for both editions
+    let mut s = Song::new();
+    s.add_row("V");
+    s.add_row("C");
+    s.add_row("V");
+    s.add_row("C");
+    assert_eq!(s.parts.iter().map(|p| p.code()).collect::<Vec<_>>(), ["V1", "C", "V2", "C2"]);
+    s.parts[0].text = "one\ntwo".into();
+    assert_eq!(s.rows_listing(), "1. V1: one / two\n2. C: \n3. V2: \n4. C2: ");
+}
+
+/// plan: ↑ ↓ (and the other slide keys, the ⏮ ⏭ buttons, next-slide / prev-slide) move between
+/// the cells of a song and the verses of a bible item only; Ctrl+↑ ↓ move between items. Other
+/// items (text, pictures, videos) still go on to the next / previous item.
+#[test]
+fn ui_slide_keys_stay_inside_song_and_bible_items() {
+    use crate::app::{ItemRef, Tab};
+    use crate::shortcuts::{Action, KeyBinding};
+    use eframe::egui::{Key, Modifiers};
+    let mut h = Harness::new();
+    assert!(Action::NextItem.defaults().contains(&KeyBinding::ctrl(Key::ArrowDown)));
+    assert!(Action::PrevItem.defaults().contains(&KeyBinding::ctrl(Key::ArrowUp)));
+    let bible = Passage {
+        reference: "X 1:1-2".into(),
+        version: "NOPE".into(),
+        verses: vec![
+            PassageVerse { book: "X".into(), chapter: 1, verse: 1, text: "first verse".into(), ..Default::default() },
+            PassageVerse { book: "X".into(), chapter: 1, verse: 2, text: "second verse".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    h.app.service.items.push(ServiceItem::new(ItemKind::Text { title: "Before".into(), text: "a\n---\nb".into() }));
+    h.app.service.items.push(ServiceItem::new(ItemKind::Song(sample_song())));
+    h.app.service.items.push(ServiceItem::new(ItemKind::Bible(bible)));
+    h.app.service.items.push(ServiceItem::new(ItemKind::Text { title: "After".into(), text: "c\n---\nd".into() }));
+    h.app.tab = Tab::Service;
+    h.frame(vec![]);
+    // the last cell of the song: B (slide 6, the chorus sung again, is no cell of its own:
+    // plan round 7)
+    let song_last = 5;
+    let bible_last = h.app.slides_of(ItemRef::Service(2)).len() - 1;
+    assert!(bible_last >= 1, "two verses, two slides");
+    let at = |h: &Harness| (h.app.sel_item, h.app.sel_slide);
+    for (r, last) in [(ItemRef::Service(1), song_last), (ItemRef::Service(2), bible_last)] {
+        // the keys
+        h.app.select(r, last);
+        for k in [Key::ArrowDown, Key::ArrowRight, Key::PageDown] {
+            h.press(k);
+            assert_eq!(at(&h), (Some(r), last), "{k:?} at the end of {r:?}");
+        }
+        h.app.select(r, 0);
+        for k in [Key::ArrowUp, Key::ArrowLeft, Key::PageUp] {
+            h.press(k);
+            assert_eq!(at(&h), (Some(r), 0), "{k:?} at the start of {r:?}");
+        }
+        // inside the item they still step
+        h.press(Key::ArrowDown);
+        assert_eq!(at(&h), (Some(r), 1));
+        h.press(Key::ArrowUp);
+        assert_eq!(at(&h), (Some(r), 0));
+        // the buttons and the commands do the same
+        h.app.step_slide(false);
+        assert_eq!(at(&h), (Some(r), 0), "⏮ at the start of {r:?}");
+        cmd(&mut h, "prev-slide").unwrap();
+        assert_eq!(at(&h), (Some(r), 0), "prev-slide at the start of {r:?}");
+        h.app.select(r, last);
+        h.app.step_slide(true);
+        assert_eq!(at(&h), (Some(r), last), "⏭ at the end of {r:?}");
+        cmd(&mut h, "next-slide").unwrap();
+        assert_eq!(at(&h), (Some(r), last), "next-slide at the end of {r:?}");
+    }
+    // Ctrl+↓ / Ctrl+↑ (and next-item / prev-item) move between the items
+    h.app.select(ItemRef::Service(1), 2);
+    h.frame(key(Key::ArrowDown, Modifiers::COMMAND));
+    assert_eq!(at(&h), (Some(ItemRef::Service(2)), 0));
+    h.frame(key(Key::ArrowUp, Modifiers::COMMAND));
+    assert_eq!(at(&h), (Some(ItemRef::Service(1)), 0));
+    cmd(&mut h, "next-item").unwrap();
+    assert_eq!(at(&h), (Some(ItemRef::Service(2)), 0));
+    cmd(&mut h, "prev-item").unwrap();
+    assert_eq!(at(&h), (Some(ItemRef::Service(1)), 0));
+    // other items still go on to the next / previous one
+    h.app.select(ItemRef::Service(0), 1);
+    h.press(Key::ArrowDown);
+    assert_eq!(at(&h), (Some(ItemRef::Service(1)), 0), "a text item goes on to the next item");
+    h.app.select(ItemRef::Service(3), 0);
+    h.press(Key::ArrowUp);
+    assert_eq!(at(&h), (Some(ItemRef::Service(2)), bible_last), "a text item goes back to the previous item");
+    // Settings › keyboard shortcuts says so, in both languages
+    h.app.tab = Tab::Settings;
+    h.app.settings_section = crate::app::SettingsSection::Marks;
+    h.frame_with(tall());
+    h.frame_with(tall());
+    for k in ["action.NextSlide", "action.NextItem", "settings.slide_keys_in_item"] {
+        let text = crate::i18n::t(k);
+        assert!(h.texts.iter().any(|t| t == &text), "{k}: {text}: {:?}", h.texts);
+    }
+    assert!(crate::i18n::t("action.NextSlide").contains("cell"), "{}", crate::i18n::t("action.NextSlide"));
+}
+
+/// plan: in live mode the selected cell of a song item follows the projected slide, and a
+/// click on a cell projects its row (also `song-item select`). Live mode off: as before.
+#[test]
+fn ui_song_cell_follows_the_projection_in_live_mode() {
+    use crate::app::ItemRef;
+    use eframe::egui::Key;
+    let mut h = Harness::new();
+    let _song = two_column_song_in_service(&mut h);
+    let r = ItemRef::Service(0);
+    // rows: V1 (jedna… / one), C (refrén / chorus); slides: V1, C
+    let row_of = |h: &Harness, slide: usize| -> usize {
+        let slides = h.app.slides_of(r);
+        let tag = slides[slide].tag.clone().unwrap();
+        item_song(h).parts.iter().position(|p| p.tag == tag).unwrap()
+    };
+    // live mode off: the keys leave the cell where it is
+    h.app.select_cell(0, 1).unwrap();
+    h.press(Key::ArrowDown);
+    h.frame(vec![]);
+    assert_eq!(h.app.sel_slide, 1);
+    assert_eq!(h.app.service_cell, Some((0, 1)), "no sync without live mode");
+    // live mode on: the cell moves to the projected row, keeping its column
+    h.app.set_live_mode(true);
+    h.app.select(r, 0);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.app.live_pos, Some((r, 0)));
+    assert_eq!(h.app.service_cell, Some((row_of(&h, 0), 1)));
+    h.press(Key::ArrowDown);
+    h.frame(vec![]);
+    assert_eq!(h.app.live_pos, Some((r, 1)));
+    assert_eq!(h.app.service_cell, Some((row_of(&h, 1), 1)), "↓: the cell follows");
+    h.press(Key::Home);
+    h.frame(vec![]);
+    assert_eq!(h.app.service_cell, Some((row_of(&h, 0), 1)), "Home: the cell follows");
+    // no cell selected yet: the first column
+    h.app.service_cell = None;
+    cmd(&mut h, "select-slide 2").unwrap();
+    h.frame(vec![]);
+    assert_eq!(h.app.service_cell, Some((row_of(&h, 1), 0)), "select-slide: the cell follows (column 1)");
+    // a click on a cell projects its row
+    h.frame(vec![]);
+    let one = middle_text(&h, "one").unwrap().1;
+    h.frame(click_at(one.center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.service_cell, Some((0, 1)));
+    assert_eq!(h.app.live_pos, Some((r, 0)), "the clicked row is projected");
+    assert_eq!(row_of(&h, 0), 0);
+    let Scene::Text(t) = &h.app.live else { panic!("{:?}", h.app.live) };
+    assert!(t.text.contains("jedna"), "{}", t.text);
+    // the same from MCP / the command line
+    cmd(&mut h, "song-item select=true row=2 column=2").unwrap();
+    h.frame(vec![]);
+    assert_eq!(h.app.service_cell, Some((1, 1)));
+    assert_eq!(h.app.live_pos, Some((r, 1)), "song-item select projects the row in live mode");
+    // copying another cell does not change what is projected
+    cmd(&mut h, "song-item copy=true row=1 column=1").unwrap();
+    assert_eq!(h.app.live_pos, Some((r, 1)));
+    // editing a cell is not disturbed by the sync
+    h.app.select_cell(1, 1).unwrap();
+    h.app.toggle_cell_edit();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.app.service_cell_editing);
+    assert_eq!(h.app.service_cell, Some((1, 1)));
+    h.app.toggle_cell_edit();
+    // live mode off again: a click selects only the cell
+    h.app.set_live_mode(false);
+    h.frame(vec![]);
+    let jedna = middle_text(&h, "jedna\ndvě\ntři\nčtyři\npět").unwrap().1;
+    h.frame(click_at(jedna.center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.service_cell, Some((0, 0)));
+    assert_eq!(h.app.live_pos, Some((r, 1)), "live mode off: a click projects nothing");
+}
+
+/// plan: Settings › Bible offers the bible import (also with no bible installed).
+#[test]
+fn settings_bible_section_imports_bibles() {
+    use crate::app::Tab;
+    let mut h = Harness::new();
+    h.app.tab = Tab::Settings;
+    h.app.settings_section = crate::app::SettingsSection::Bible;
+    let saved = std::mem::take(&mut h.app.bible.bibles);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let label = crate::i18n::t("settings.bible_import");
+    assert!(h.texts.iter().any(|t| t.contains(&label)), "{label}: {:?}", h.texts);
+    h.app.bible.bibles = saved;
+    h.frame(vec![]);
+    assert!(h.texts.iter().any(|t| t.contains(&label)), "{label}: {:?}", h.texts);
+    // the command of the button
+    assert!(crate::remote::COMMANDS.iter().any(|c| c.name == "import-bible"));
+}
+
+// ---------------------------------------------------------------------------
+// plan 0.3.2 round 6
+
+/// plan: a mark key goes to the first slide of a name that is there several times (C, C, C:
+/// always the first chorus); differently named slides (V1, V2, …) are cycled through, each at
+/// its first slide (never the second page of V2). `song-item mark=` does the same.
+#[test]
+fn ui_mark_keys_go_to_the_first_of_a_name_and_cycle_between_names() {
+    use crate::app::{ItemRef, Tab};
+    use eframe::egui::Key;
+    let mut h = Harness::new();
+    h.app.service.items.push(ServiceItem::new(ItemKind::Song(sample_song())));
+    h.app.tab = Tab::Service;
+    // slides: V1 C V2a V2b C B C
+    h.app.select(ItemRef::Service(0), 5);
+    h.frame(vec![]);
+    h.press(Key::C);
+    assert_eq!(h.app.sel_slide, 1, "from B: the first chorus");
+    h.press(Key::C);
+    assert_eq!(h.app.sel_slide, 1, "the same name again: stays on the first");
+    h.app.select(ItemRef::Service(0), 6);
+    h.frame(vec![]);
+    h.press(Key::C);
+    assert_eq!(h.app.sel_slide, 1, "from the last chorus: the first one");
+    h.press(Key::V);
+    assert_eq!(h.app.sel_slide, 0, "V1");
+    h.press(Key::V);
+    assert_eq!(h.app.sel_slide, 2, "V2 at its first page");
+    h.press(Key::V);
+    assert_eq!(h.app.sel_slide, 0, "back to V1, never V2's second page");
+    h.app.select(ItemRef::Service(0), 3);
+    h.frame(vec![]);
+    h.press(Key::V);
+    assert_eq!(h.app.sel_slide, 0, "from V2's second page: on to V1");
+    // the command does the same as the key
+    let ctx = h.ctx.clone();
+    h.app.select(ItemRef::Service(0), 6);
+    let args = crate::remote::parse_line("song-item mark=C").unwrap().1;
+    h.app.run_command("song-item", &args, &ctx).unwrap();
+    assert_eq!(h.app.sel_slide, 1);
+    let args = crate::remote::parse_line("song-item mark=V").unwrap().1;
+    h.app.run_command("song-item", &args, &ctx).unwrap();
+    assert_eq!(h.app.sel_slide, 0);
+    h.app.run_command("song-item", &args, &ctx).unwrap();
+    assert_eq!(h.app.sel_slide, 2);
+}
+
+/// A bible for typing in the bible item's lists: Genesis (12 chapters of 12 verses), Exodus,
+/// Galatians and Titus, made the current bible. Returns it and the service item with
+/// Genesis 1:1-3.
+fn typing_bible(h: &mut Harness) -> (crate::bible::Bible, crate::app::ItemRef) {
+    use crate::bible::*;
+    for b in crate::bible::list_bibles().iter().filter(|b| b.name == "Typing EN") {
+        crate::bible::Bible::delete(&b.id);
+    }
+    let chapter = |book: u32, n: u32, verses: u32| Chapter {
+        number: n,
+        verses: (1..=verses)
+            .map(|v| Verse { number: v, text: format!("And the word {book} {n} {v} was with them in the beginning.") })
+            .collect(),
+    };
+    let book = |number: u32, chapters: u32, verses: u32| Book {
+        number,
+        name: String::new(),
+        abbrev: String::new(),
+        chapters: (1..=chapters).map(|c| chapter(number, c, verses)).collect(),
+    };
+    let mut meta = new_meta("Typing EN", "TYP", "");
+    meta.language = "en".into();
+    let b = Bible::new(meta, vec![book(1, 12, 12), book(2, 2, 3), book(48, 2, 3), book(56, 1, 3)]);
+    b.save().unwrap();
+    h.app.bible.bibles = crate::bible::list_bibles();
+    h.app.bible.current = Some(b.clone());
+    h.app.bible_cache.clear();
+    h.app.bible.query = "Genesis 1:1-3".into();
+    h.app.run_bible_search();
+    let p = h.app.bible_selected_passage().unwrap();
+    h.app.add_to_service(ItemKind::Bible(p));
+    h.app.settings.verses_per_slide = 1;
+    h.app.tab = crate::app::Tab::Service;
+    let r = crate::app::ItemRef::Service(h.app.service.items.len() - 1);
+    h.app.select(r, 0);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    (b, r)
+}
+
+/// The bible item's book list entry `name` (the left column of its lists).
+fn book_entry(h: &Harness, name: &str) -> Option<eframe::egui::Rect> {
+    h.text_shapes()
+        .into_iter()
+        .filter(|t| t.galley.text() == name)
+        .map(|t| t.visual_bounding_rect())
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+}
+
+/// The bible item's chapter list entry `n` (right of the book list starting at `books_left`).
+fn chapter_entry(h: &Harness, books_left: f32, n: u32) -> Option<eframe::egui::Rect> {
+    h.text_shapes()
+        .into_iter()
+        .map(|t| (t.galley.text(), t.visual_bounding_rect()))
+        .find(|(t, r)| *t == n.to_string() && r.left() > books_left + 100.0 && r.left() < books_left + 240.0)
+        .map(|(_, r)| r)
+}
+
+/// The bible item's verse `n` in the chapter's text (right of the chapter list).
+fn verse_entry(h: &Harness, books_left: f32, n: u32) -> Option<eframe::egui::Rect> {
+    h.text_shapes()
+        .into_iter()
+        .map(|t| (t.galley.text(), t.visual_bounding_rect()))
+        .find(|(t, r)| t.starts_with(&format!("{n}  And the word")) && r.left() > books_left + 180.0)
+        .map(|(_, r)| r)
+}
+
+/// plan: in a bible item (Service tab) typing a book's first letters goes to it (the same
+/// letter again: the next book with it), digits typed quickly go to a chapter / verse.
+#[test]
+fn ui_typing_in_the_bible_items_lists_goes_to_books_chapters_and_verses() {
+    use eframe::egui::Key;
+    let mut h = Harness::new();
+    let (bible, _r) = typing_bible(&mut h);
+    h.app.settings.live_follows_selection = false;
+    h.frame(vec![]);
+    let genesis = book_entry(&h, "Genesis").unwrap_or_else(|| panic!("{:?}", h.texts));
+    let left = genesis.left();
+    // the book list is used: a click on its entry
+    h.frame(click_at(genesis.center()));
+    h.frame(vec![]);
+    let (live, live_pos, slide) = (h.app.live.clone(), h.app.live_pos, h.app.sel_slide);
+    let book = |h: &Harness| h.app.bible_nav.book;
+    h.press(Key::G);
+    h.frame(vec![]);
+    assert_eq!(book(&h), Some(48), "g from Genesis: Galatians");
+    h.press(Key::G);
+    h.frame(vec![]);
+    assert_eq!(book(&h), Some(1), "g again: back to Genesis");
+    h.press(Key::T);
+    h.frame(vec![]);
+    assert_eq!(book(&h), Some(56), "t: Titus");
+    // E is a mark key and L is live mode elsewhere: here they are letters of books
+    h.press(Key::E);
+    h.frame(vec![]);
+    assert_eq!(book(&h), Some(2), "e: Exodus");
+    h.press(Key::G);
+    h.frame(vec![]);
+    assert_eq!(book(&h), Some(1), "g from Exodus: Genesis first");
+    h.press(Key::L);
+    h.frame(vec![]);
+    assert!(!h.app.settings.live_follows_selection, "L typed into the book list is not live mode");
+    // the chapter list: 1, 2 typed quickly = chapter 12
+    let one = chapter_entry(&h, left, 1).unwrap_or_else(|| panic!("{:?}", h.texts));
+    h.frame(click_at(one.center()));
+    h.frame(vec![]);
+    h.press(Key::Num1);
+    h.press(Key::Num2);
+    h.frame(vec![]);
+    assert_eq!((h.app.bible_nav.book, h.app.bible_nav.chapter), (Some(1), Some(12)), "chapter 12");
+    // the verses: a click (live mode off: nothing goes live), then 1, 1 = verse 11
+    let three = verse_entry(&h, left, 3).unwrap_or_else(|| panic!("{:?}", h.texts));
+    h.frame(click_at(three.center()));
+    h.frame(vec![]);
+    h.press(Key::Num1);
+    h.press(Key::Num1);
+    h.frame(vec![]);
+    assert_eq!(h.app.bible_nav.found, Some((1, 12, 11)), "verse 11 is marked");
+    assert_eq!((h.app.live.clone(), h.app.live_pos, h.app.sel_slide), (live, live_pos, slide), "nothing went live");
+    // the command chooses a book as well
+    let ctx = h.ctx.clone();
+    let args = crate::remote::parse_line("bible-item book=Gal").unwrap().1;
+    h.app.run_command("bible-item", &args, &ctx).unwrap();
+    assert_eq!(h.app.bible_nav.book, Some(48));
+    crate::bible::Bible::delete(&bible.meta.id);
+}
+
+/// plan: Ctrl+D pins the bible item's passage in the Service tab too; with live mode off a
+/// clicked verse is only selected (Enter shows it), with live mode on it goes live at once.
+#[test]
+fn ui_bible_item_click_without_live_mode_and_ctrl_d() {
+    use eframe::egui::{Key, Modifiers};
+    let mut h = Harness::new();
+    let (bible, r) = typing_bible(&mut h);
+    h.app.settings.live_follows_selection = false;
+    h.frame(vec![]);
+    let left = book_entry(&h, "Genesis").unwrap().left();
+    let before = (h.app.live.clone(), h.app.live_pos);
+    // a verse of the passage: selected, not live
+    let two = verse_entry(&h, left, 2).unwrap_or_else(|| panic!("{:?}", h.texts));
+    h.frame(click_at(two.center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.bible_now(r), Some((1, 1, 2)));
+    assert_eq!((h.app.live.clone(), h.app.live_pos), before.clone(), "live mode off: a click shows nothing live");
+    h.press(Key::Enter);
+    assert_eq!(h.app.live_pos, Some((r, 1)), "Enter shows it");
+    // a verse outside the passage: chosen, not live; Enter shows it
+    let before = (h.app.live.clone(), h.app.live_pos);
+    let ch2 = chapter_entry(&h, left, 2).unwrap();
+    h.frame(click_at(ch2.center()));
+    h.frame(vec![]);
+    let three = verse_entry(&h, left, 3).unwrap_or_else(|| panic!("{:?}", h.texts));
+    h.frame(click_at(three.center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.bible_now(r), Some((1, 2, 3)));
+    assert_eq!((h.app.live.clone(), h.app.live_pos), before, "outside the passage: not live either");
+    h.press(Key::Enter);
+    h.frame(vec![]);
+    assert_eq!(h.app.bible_outside_live(), Some((r, (1, 2, 3))), "Enter shows the chosen verse");
+    // live mode on: a click goes live at once
+    h.app.settings.live_follows_selection = true;
+    h.frame(vec![]);
+    let one = verse_entry(&h, left, 1).unwrap();
+    h.frame(click_at(one.center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.bible_outside_live(), Some((r, (1, 2, 1))));
+    // Ctrl+D pins the passage (the command pin=true toggles it back)
+    h.app.select(r, 0);
+    h.frame(vec![]);
+    let reference = match &h.app.service.items[0].kind {
+        ItemKind::Bible(p) => p.reference.clone(),
+        k => panic!("{k:?}"),
+    };
+    h.app.bible.bookmarks.pins.retain(|p| p.bible != bible.meta.id);
+    h.frame(key(Key::D, Modifiers::COMMAND));
+    assert!(h.app.bible.bookmarks.is_pinned(&reference, &bible.meta.id), "Ctrl+D in the Service tab");
+    let ctx = h.ctx.clone();
+    let args = crate::remote::parse_line("bible-item pin=true").unwrap().1;
+    h.app.run_command("bible-item", &args, &ctx).unwrap();
+    assert!(!h.app.bible.bookmarks.is_pinned(&reference, &bible.meta.id), "pin=true toggles it");
+    // the command follows live mode as a click does
+    h.app.settings.live_follows_selection = false;
+    let before = (h.app.live.clone(), h.app.live_pos);
+    let args = crate::remote::parse_line("bible-item chapter=3 verse=4").unwrap().1;
+    h.app.run_command("bible-item", &args, &ctx).unwrap();
+    assert_eq!(h.app.bible_now(r), Some((1, 3, 4)));
+    assert_eq!((h.app.live.clone(), h.app.live_pos), before, "live mode off: the command shows nothing live");
+    crate::bible::Bible::delete(&bible.meta.id);
+}
+
+/// plan: a new song row gets the focus at once — the Service tab: its first cell, being edited
+/// (also with `song-item add=`); the Songs tab: its text field.
+#[test]
+fn ui_a_new_song_row_gets_the_focus() {
+    use eframe::egui::Event;
+    let mut h = Harness::new();
+    two_column_song_in_service(&mut h);
+    let verse = book_entry(&h, &crate::i18n::t("mark.V")).unwrap_or_else(|| panic!("{:?}", h.texts));
+    h.frame(click_at(verse.center()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.app.service_cell, Some((2, 0)), "the new row's first cell is selected");
+    assert!(h.app.service_cell_editing, "…and being edited");
+    h.frame(vec![Event::Text("new words".into())]);
+    h.frame(vec![]);
+    assert_eq!(item_song(&h).parts[2].text, "new words");
+    // the command does the same
+    let ctx = h.ctx.clone();
+    h.app.service_cell_editing = false;
+    let args = crate::remote::parse_line("song-item add=C").unwrap().1;
+    h.app.run_command("song-item", &args, &ctx).unwrap();
+    assert_eq!(h.app.service_cell, Some((3, 0)));
+    assert!(h.app.service_cell_editing);
+    // the Songs tab: the new part's text field takes the typing
+    h.app.service_cell_editing = false;
+    h.app.tab = crate::app::Tab::Songs;
+    h.app.songs.song = sample_song();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let n = h.app.songs.song.parts.len();
+    let verse = book_entry(&h, &crate::i18n::t("mark.V")).unwrap_or_else(|| panic!("{:?}", h.texts));
+    h.frame(click_at(verse.center()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.app.songs.song.parts.len(), n + 1);
+    h.frame(vec![Event::Text("typed".into())]);
+    h.frame(vec![]);
+    assert_eq!(h.app.songs.song.parts[n].text, "typed", "the new part's field has the focus");
+}
+
+/// plan: a key for going to item number N of the service (J, then one or two digits).
+#[test]
+fn ui_j_and_a_number_go_to_that_item() {
+    use crate::app::{ItemRef, Tab};
+    use crate::shortcuts::{Action, KeyBinding};
+    use eframe::egui::Key;
+    let mut h = Harness::new();
+    for i in 1..=12 {
+        h.app.service.items.push(ServiceItem::new(ItemKind::Text { title: format!("Item {i}"), text: format!("text {i}") }));
+    }
+    h.app.tab = Tab::Service;
+    h.app.settings.live_follows_selection = false;
+    h.frame(vec![]);
+    h.press(Key::J);
+    h.press(Key::Num1);
+    h.press(Key::Num2);
+    h.frame(vec![]);
+    assert_eq!(h.app.sel_item, Some(ItemRef::Service(11)), "J 1 2: item 12");
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "the item has the keyboard focus");
+    h.press(Key::J);
+    h.press(Key::Num3);
+    h.frame(vec![]);
+    assert_eq!(h.app.sel_item, Some(ItemRef::Service(2)), "J 3: item 3 at once (there is no item 30)");
+    h.press(Key::J);
+    h.press(Key::Num1);
+    h.press(Key::Enter);
+    h.frame(vec![]);
+    assert_eq!(h.app.sel_item, Some(ItemRef::Service(0)), "J 1 Enter: item 1");
+    h.press(Key::J);
+    h.press(Key::Num9);
+    h.frame(vec![]);
+    assert_eq!(h.app.sel_item, Some(ItemRef::Service(8)), "J 9: item 9");
+    // no such item: nothing changes
+    h.app.service.items.truncate(3);
+    h.app.select(ItemRef::Service(1), 0);
+    h.frame(vec![]);
+    h.press(Key::J);
+    h.press(Key::Num7);
+    h.frame(vec![]);
+    assert_eq!(h.app.sel_item, Some(ItemRef::Service(1)));
+    // a shortcut of its own, listed in the Settings
+    assert_eq!(Action::GoToItem.defaults(), vec![KeyBinding::plain(Key::J)]);
+    assert!(Action::ALL.contains(&Action::GoToItem));
+    assert_ne!(crate::i18n::t("action.GoToItem"), "action.GoToItem");
+    let s = crate::shortcuts::Shortcuts::default();
+    assert!(s.conflicts(&KeyBinding::plain(Key::J), Action::GoToItem).is_empty());
+    assert!(!h.app.settings.marks.iter().any(|m| m.key == Some(KeyBinding::plain(Key::J))));
+}
+
+/// plan: a list / menu scrolls to the option focused with the keyboard (the Bible tab's
+/// "Browse:" book list).
+#[test]
+fn ui_the_browse_book_list_scrolls_to_the_focused_book() {
+    use crate::app::Tab;
+    use eframe::egui::{Key, Order};
+    let mut h = Harness::new();
+    use crate::bible::*;
+    for b in crate::bible::list_bibles().iter().filter(|b| b.name == "Browse EN") {
+        crate::bible::Bible::delete(&b.id);
+    }
+    let books = (1..=66)
+        .map(|n| Book {
+            number: n,
+            name: String::new(),
+            abbrev: String::new(),
+            chapters: vec![Chapter { number: 1, verses: vec![Verse { number: 1, text: format!("In the beginning was book {n}.") }] }],
+        })
+        .collect();
+    let mut meta = new_meta("Browse EN", "BRW", "");
+    meta.language = "en".into();
+    let bible = Bible::new(meta, books);
+    bible.save().unwrap();
+    h.app.bible.bibles = crate::bible::list_bibles();
+    h.app.bible.current = Some(bible.clone());
+    h.app.tab = Tab::Bible;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    // Tab to the book list's button, Space opens it, Tab goes through its books
+    let mut opened = false;
+    for _ in 0..80 {
+        h.press(Key::Tab);
+        h.frame(vec![]);
+        let Some(id) = h.ctx.memory(|m| m.focused()) else { continue };
+        let r = h.ctx.read_response(id).unwrap();
+        let genesis = h.text_rect("Genesis");
+        if genesis.is_some_and(|g| r.rect.contains_rect(g)) {
+            h.press(Key::Space);
+            h.frame(vec![]);
+            opened = true;
+            break;
+        }
+    }
+    assert!(opened, "the book list's button is reached with Tab");
+    let mut hidden_at_first = 0;
+    let mut checked = 0;
+    for _ in 0..40 {
+        h.press(Key::Tab);
+        let Some(id) = h.ctx.memory(|m| m.focused()) else { continue };
+        let first = h.ctx.read_response(id).unwrap();
+        if first.layer_id.order == Order::Background {
+            continue;
+        }
+        if first.interact_rect != first.rect {
+            hidden_at_first += 1;
+        }
+        for _ in 0..40 {
+            h.frame(vec![]);
+        }
+        let r = h.ctx.read_response(id).unwrap();
+        assert!(
+            r.interact_rect.expand(0.5).contains_rect(r.rect),
+            "the focused book stays out of view: {:?} shown {:?}",
+            r.rect,
+            r.interact_rect
+        );
+        checked += 1;
+    }
+    assert!(checked > 25, "Tab went through the books ({checked})");
+    assert!(hidden_at_first > 0, "the list is longer than its view");
+    crate::bible::Bible::delete(&bible.meta.id);
+}
+
+// ---------------------------------------------------------------------------
+// plan round 7
+
+/// The titles of the service items, in order.
+fn item_titles(h: &Harness) -> Vec<String> {
+    h.app.service.items.iter().map(|i| i.title()).collect()
+}
+
+/// plan: Shift+F10 and the Menu ("right click") key open the context menu of a service item
+/// (the focused row, else the selected item), its first entry focused; `edit-item` is the
+/// command of its Edit entry.
+#[test]
+fn ui_shift_f10_and_the_menu_key_open_an_items_context_menu() {
+    use crate::app::{ItemRef, Tab};
+    use crate::shortcuts::{Action, KeyBinding};
+    use eframe::egui::{Key, Modifiers};
+    let mut h = Harness::new();
+    for title in ["Alpha", "Beta", "Gamma"] {
+        h.app.service.items.push(ServiceItem::new(ItemKind::Text { title: title.into(), text: "text".into() }));
+    }
+    h.app.tab = Tab::Service;
+    h.app.sel_item = Some(ItemRef::Service(1));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let dup = crate::i18n::t("service.duplicate");
+    let up = crate::i18n::t("service.move_up");
+    assert!(!h.texts.contains(&dup), "no menu yet");
+    h.frame(key(Key::F10, Modifiers::SHIFT));
+    h.frame(vec![]);
+    assert!(h.texts.contains(&dup), "Shift+F10 opens the menu: {:?}", h.texts);
+    let focused = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).expect("an entry of the menu is focused");
+    let up_rect = h.text_rect(&up).unwrap_or_else(|| panic!("{:?}", h.texts));
+    assert!(focused.rect.contains(up_rect.center()), "the first entry (Move up) has the focus");
+    h.press(Key::Enter);
+    h.frame(vec![]);
+    assert_eq!(item_titles(&h), ["Beta", "Alpha", "Gamma"], "Enter: Beta moved up");
+    assert!(!h.texts.contains(&dup), "the menu closed");
+    // the Menu key on the row focused with the keyboard (J 3)
+    h.press(Key::J);
+    h.press(Key::Num3);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.press(Key::Menu);
+    h.frame(vec![]);
+    assert!(h.texts.contains(&dup), "the Menu key opens the menu: {:?}", h.texts);
+    let gamma = h.text_shapes().into_iter().find(|t| t.galley.text().ends_with("Gamma")).map(|t| t.visual_bounding_rect()).unwrap();
+    let dup_rect = h.text_rect(&dup).unwrap();
+    assert!((dup_rect.top() - gamma.top()).abs() < 200.0, "the menu is at item 3's row: {gamma:?} {dup_rect:?}");
+    h.press(Key::Enter);
+    h.frame(vec![]);
+    assert_eq!(item_titles(&h), ["Beta", "Gamma", "Alpha"], "Enter: item 3 (Gamma) moved up");
+    // the key: customizable, both defaults, no clash
+    assert_eq!(
+        Action::ItemMenu.defaults(),
+        vec![KeyBinding { key: Key::F10, ctrl: false, shift: true, alt: false }, KeyBinding::plain(Key::Menu)]
+    );
+    assert!(Action::ALL.contains(&Action::ItemMenu));
+    assert_ne!(crate::i18n::t("action.ItemMenu"), "action.ItemMenu");
+    let s = crate::shortcuts::Shortcuts::default();
+    for b in Action::ItemMenu.defaults() {
+        assert!(s.conflicts(&b, Action::ItemMenu).is_empty(), "{b} clashes");
+    }
+    // the Edit entry's command
+    assert!(crate::remote::COMMANDS.iter().any(|c| c.name == "edit-item"));
+    h.app.service.items.push(ServiceItem::new(ItemKind::Song(sample_song())));
+    h.app.sel_item = Some(ItemRef::Service(3));
+    let ctx = h.ctx.clone();
+    h.app.run_command("edit-item", &Default::default(), &ctx).unwrap();
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!((h.app.tab, h.app.songs.song.title.as_str()), (Tab::Songs, "Test song"), "edit-item opens the song in the Songs tab");
+}
+
+/// plan: in a song item the slide keys go from cell to cell one by one, in the order the rows
+/// are shown (each part once, its pages in turn) — whatever the mark letters did before.
+#[test]
+fn ui_slide_keys_go_through_a_songs_cells_one_by_one() {
+    use crate::app::{ItemRef, Tab};
+    use eframe::egui::Key;
+    let mut h = Harness::new();
+    h.app.service.items.push(ServiceItem::new(ItemKind::Song(sample_song())));
+    h.app.tab = Tab::Service;
+    let r = ItemRef::Service(0);
+    // rows V1 C V2 B; slides V1 C V2a V2b C B C
+    h.app.select(r, 0);
+    h.frame(vec![]);
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        h.press(Key::ArrowDown);
+        seen.push(h.app.sel_slide);
+    }
+    assert_eq!(seen, [1, 2, 3, 5, 5], "↓: cell after cell, the last one stays");
+    seen.clear();
+    for _ in 0..5 {
+        h.press(Key::ArrowUp);
+        seen.push(h.app.sel_slide);
+    }
+    assert_eq!(seen, [3, 2, 1, 0, 0], "↑: back cell after cell");
+    h.app.select(r, 6);
+    h.frame(vec![]);
+    h.press(Key::ArrowDown);
+    assert_eq!(h.app.sel_slide, 2, "from the chorus sung again: the row after the chorus");
+    h.app.select(r, 4);
+    h.frame(vec![]);
+    h.press(Key::ArrowUp);
+    assert_eq!(h.app.sel_slide, 0, "from the chorus sung again: the row before it");
+    h.app.select(r, 5);
+    h.frame(vec![]);
+    h.press(Key::C);
+    assert_eq!(h.app.sel_slide, 1, "the mark key: the first chorus");
+    h.press(Key::ArrowDown);
+    assert_eq!(h.app.sel_slide, 2, "then ↓: the next cell");
+    h.press(Key::ArrowRight);
+    assert_eq!(h.app.sel_slide, 3);
+    h.press(Key::PageDown);
+    assert_eq!(h.app.sel_slide, 5);
+    h.press(Key::Home);
+    assert_eq!(h.app.sel_slide, 0, "Home: the first cell");
+    h.press(Key::End);
+    assert_eq!(h.app.sel_slide, 5, "End: the last cell");
+    // the commands go the same way
+    let ctx = h.ctx.clone();
+    let cmd = |h: &mut Harness, name: &str| {
+        h.app.run_command(name, &Default::default(), &ctx).unwrap();
+        h.app.sel_slide
+    };
+    h.app.select(r, 6);
+    assert_eq!(cmd(&mut h, "next-slide"), 2);
+    assert_eq!(cmd(&mut h, "last-slide"), 5);
+    assert_eq!(cmd(&mut h, "prev-slide"), 3);
+    assert_eq!(cmd(&mut h, "first-slide"), 0);
+    // rows V1 C, sung C V1: the rows' order counts
+    let mut song = sample_song();
+    song.parts.truncate(2);
+    song.order = "C V1".into();
+    h.app.service.items.push(ServiceItem::new(ItemKind::Song(song)));
+    let r2 = ItemRef::Service(1);
+    h.app.select(r2, 1);
+    h.frame(vec![]);
+    h.press(Key::ArrowDown);
+    assert_eq!(h.app.sel_slide, 0, "V1 (slide 2), ↓: C (slide 1)");
+    h.press(Key::ArrowDown);
+    assert_eq!(h.app.sel_slide, 0, "C is the last row");
+    h.press(Key::ArrowUp);
+    assert_eq!(h.app.sel_slide, 1);
+}
+
+/// plan: every drop-down list scrolls to the option focused with the keyboard — the Bible tab's
+/// filter "All books", walked with ↓.
+#[test]
+fn ui_the_all_books_filter_list_scrolls_to_the_focused_book() {
+    use crate::app::Tab;
+    use eframe::egui::{Key, Order};
+    let mut h = Harness::new();
+    use crate::bible::*;
+    for b in crate::bible::list_bibles().iter().filter(|b| b.name == "Filter EN") {
+        crate::bible::Bible::delete(&b.id);
+    }
+    let books = (1..=66)
+        .map(|n| Book {
+            number: n,
+            name: String::new(),
+            abbrev: String::new(),
+            chapters: vec![Chapter { number: 1, verses: vec![Verse { number: 1, text: format!("In the beginning was book {n}.") }] }],
+        })
+        .collect();
+    let mut meta = new_meta("Filter EN", "FLT", "");
+    meta.language = "en".into();
+    let bible = Bible::new(meta, books);
+    bible.save().unwrap();
+    h.app.bible.bibles = crate::bible::list_bibles();
+    h.app.bible.current = Some(bible.clone());
+    h.app.tab = Tab::Bible;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let all = crate::i18n::t("bible.all_books");
+    // Tab to the filter list's button, Space opens it
+    let mut opened = false;
+    for _ in 0..80 {
+        h.press(Key::Tab);
+        h.frame(vec![]);
+        let Some(id) = h.ctx.memory(|m| m.focused()) else { continue };
+        let r = h.ctx.read_response(id).unwrap();
+        if h.text_rect(&all).is_some_and(|a| r.rect.contains_rect(a)) {
+            h.press(Key::Space);
+            h.frame(vec![]);
+            opened = true;
+            break;
+        }
+    }
+    assert!(opened, "the filter list's button is reached with Tab");
+    // the list is longer than its view: before walking its last book is out of view (egui
+    // draws only the options in view)
+    let lang = crate::i18n::current_language();
+    let drawn = (0..66).filter(|&i| h.texts.contains(&bible.book_name(i, &lang))).count();
+    assert!(h.texts.contains(&all) && drawn < 60, "the list shows only some books ({drawn})");
+    assert!(!h.texts.contains(&bible.book_name(65, &lang)), "the last book is out of view");
+    let mut checked = 0;
+    let mut last = None;
+    for _ in 0..50 {
+        h.press(Key::ArrowDown);
+        let Some(id) = h.ctx.memory(|m| m.focused()) else { continue };
+        let first = h.ctx.read_response(id).unwrap();
+        if first.layer_id.order == Order::Background || last == Some(id) {
+            continue;
+        }
+        last = Some(id);
+        for _ in 0..40 {
+            h.frame(vec![]);
+        }
+        let r = h.ctx.read_response(id).unwrap();
+        assert!(
+            r.interact_rect.expand(0.5).contains_rect(r.rect),
+            "the focused book stays out of view: {:?} shown {:?}",
+            r.rect,
+            r.interact_rect
+        );
+        checked += 1;
+    }
+    assert!(checked > 30, "↓ went through the books ({checked})");
+    crate::bible::Bible::delete(&bible.meta.id);
+}
+
+/// A song whose rows share a name (as imports make them): V1, C, V1 — no order.
+fn twin_rows_song() -> Song {
+    let mut s = Song::new();
+    s.title = "Twin rows".into();
+    s.parts = vec![
+        SongPart { tag: "V".into(), number: 1, text: "first verse one".into(), translations: Vec::new() },
+        SongPart { tag: "C".into(), number: 0, text: "the chorus".into(), translations: Vec::new() },
+        SongPart { tag: "V".into(), number: 1, text: "second verse one".into(), translations: Vec::new() },
+    ];
+    s
+}
+
+/// plan (round 8): each slide of a song belongs to its own row, also when two rows have the
+/// same name; an order code still means the first part with that code.
+#[test]
+fn slide_rows_tell_rows_with_the_same_name_apart() {
+    let mut s = twin_rows_song();
+    assert_eq!(s.slide_rows(), vec![0, 1, 2]);
+    assert_eq!(s.cell_walk(), vec![0, 1, 2]);
+    s.order = "V1 C V1".into();
+    assert_eq!(s.slide_rows(), vec![0, 1, 0]);
+    // pages: a row with two pages has two slides of that row
+    let mut s = twin_rows_song();
+    s.parts[2].text = "a\n---\nb".into();
+    assert_eq!(s.slide_rows(), vec![0, 1, 2, 2]);
+    assert_eq!(s.cell_walk(), vec![0, 1, 2, 3]);
+}
+
+/// The texts `text` drawn right of the service item list, top to bottom.
+fn middle_texts(h: &Harness, text: &str) -> Vec<eframe::egui::epaint::TextShape> {
+    let mut v: Vec<_> = h.text_shapes().into_iter().filter(|t| t.galley.text() == text && t.pos.x > 285.0).cloned().collect();
+    v.sort_by(|a, b| a.pos.y.total_cmp(&b.pos.y));
+    v
+}
+
+/// Whether text shape `t` is drawn in colour `c`.
+fn drawn_in(t: &eframe::egui::epaint::TextShape, c: eframe::egui::Color32) -> bool {
+    t.override_text_color == Some(c) || t.galley.job.sections.iter().any(|s| s.format.color == c)
+}
+
+/// plan (round 8): walking a song with the arrows, the highlight goes to the second (third…)
+/// row of rows with the same name too: the selected cell (live mode) and the live colour of
+/// the row's name are on the very row shown.
+#[test]
+fn ui_the_highlight_follows_to_a_second_row_with_the_same_name() {
+    use crate::app::{ItemRef, LIVE_COLOR, Tab};
+    use eframe::egui::Key;
+    let mut h = Harness::new();
+    h.app.service.items.push(ServiceItem::new(ItemKind::Song(twin_rows_song())));
+    h.app.tab = Tab::Service;
+    let r = ItemRef::Service(0);
+    h.app.set_live_mode(true);
+    h.app.select(r, 0);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.app.service_cell.map(|c| c.0), Some(0));
+    h.press(Key::ArrowDown);
+    h.frame(vec![]);
+    assert_eq!(h.app.service_cell.map(|c| c.0), Some(1), "the chorus");
+    h.press(Key::ArrowDown);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(h.app.live_pos, Some((r, 2)), "the second V1 is live");
+    assert_eq!(h.app.service_cell.map(|c| c.0), Some(2), "the selected cell is on the second V1 row");
+    let names = middle_texts(&h, "V1");
+    assert_eq!(names.len(), 2, "two V1 rows: {:?}", h.texts);
+    assert!(!drawn_in(&names[0], LIVE_COLOR), "the first V1 is not live");
+    assert!(drawn_in(&names[1], LIVE_COLOR), "the second V1 is drawn as live");
+    // ↑ back: the first one again
+    h.press(Key::ArrowUp);
+    h.press(Key::ArrowUp);
+    h.frame(vec![]);
+    let names = middle_texts(&h, "V1");
+    assert_eq!(h.app.service_cell.map(|c| c.0), Some(0));
+    assert!(drawn_in(&names[0], LIVE_COLOR) && !drawn_in(&names[1], LIVE_COLOR));
+    // a click on the second V1's text projects that row (not the first)
+    let second = h.text_shapes().into_iter().find(|t| t.galley.text() == "second verse one").map(|t| t.visual_bounding_rect()).unwrap();
+    h.frame(click_at(second.center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.live_pos, Some((r, 2)), "a click on the second V1 row projects it");
+}
+
+/// plan (round 8): walking a long song with the arrows, the selected row scrolls into view.
+#[test]
+fn ui_walking_a_long_song_scrolls_to_the_selected_row() {
+    use crate::app::{ItemRef, Tab};
+    use eframe::egui::Key;
+    let mut h = Harness::new();
+    let mut s = Song::new();
+    s.title = "Long song".into();
+    s.parts =
+        (1..=30).map(|n| SongPart { tag: "V".into(), number: n, text: format!("line {n}\nline two"), translations: Vec::new() }).collect();
+    h.app.service.items.push(ServiceItem::new(ItemKind::Song(s)));
+    h.app.tab = Tab::Service;
+    h.app.select(ItemRef::Service(0), 0);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    // egui draws only the rows in view
+    let last = middle_texts(&h, "V30").first().map(|t| t.visual_bounding_rect());
+    assert!(!middle_texts(&h, "V1").is_empty() && last.is_none_or(|r| r.top() > 900.0), "the last row is out of view at first");
+    for n in 2..=30 {
+        h.press(Key::ArrowDown);
+        // (a scroll is animated)
+        for _ in 0..20 {
+            h.frame(vec![]);
+        }
+        let name = format!("V{n}");
+        let row = middle_texts(&h, &name)
+            .first()
+            .map(|t| t.visual_bounding_rect())
+            .unwrap_or_else(|| panic!("{name} sel {} {:?}", h.app.sel_slide, h.texts));
+        assert!(row.top() > 40.0 && row.bottom() < 880.0, "{name} is in view: {row:?}");
+    }
+    assert_eq!(h.app.sel_slide, 29);
+}
+
+/// A bible of one chapter with 60 verses, added as a bible item (selected, Service tab).
+fn long_chapter_bible(h: &mut Harness) -> crate::bible::Bible {
+    use crate::bible::*;
+    for b in crate::bible::list_bibles().iter().filter(|b| b.name == "Long EN") {
+        crate::bible::Bible::delete(&b.id);
+    }
+    let chapter = Chapter { number: 1, verses: (1..=60).map(|v| Verse { number: v, text: format!("Long verse {v} is here.") }).collect() };
+    let mut meta = new_meta("Long EN", "LNG", "");
+    meta.language = "en".into();
+    let b = Bible::new(meta, vec![Book { number: 1, name: String::new(), abbrev: String::new(), chapters: vec![chapter] }]);
+    b.save().unwrap();
+    h.app.bible.bibles = crate::bible::list_bibles();
+    h.app.bible.current = Some(b.clone());
+    h.app.bible_cache.clear();
+    h.app.bible.query = "Genesis 1:1-60".into();
+    h.app.run_bible_search();
+    let p = h.app.bible_selected_passage().unwrap();
+    h.app.add_to_service(ItemKind::Bible(p));
+    h.app.settings.verses_per_slide = 1;
+    h.app.tab = crate::app::Tab::Service;
+    let r = crate::app::ItemRef::Service(h.app.service.items.len() - 1);
+    h.app.select(r, 0);
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    b
+}
+
+/// plan (round 8): in a bible item (Service tab) a verse reached with the arrows (after Tab
+/// focused one) scrolls into view, as with Tab.
+#[test]
+fn ui_a_bible_items_verse_reached_with_the_arrows_scrolls_into_view() {
+    use eframe::egui::Key;
+    let mut h = Harness::new();
+    let bible = long_chapter_bible(&mut h);
+    let verse = |h: &Harness, n: u32| {
+        h.text_shapes()
+            .into_iter()
+            .find(|t| t.galley.text().starts_with(&format!("{n}  Long verse {n} ")))
+            .map(|t| t.visual_bounding_rect())
+    };
+    assert!(verse(&h, 1).is_some(), "the first verse is drawn");
+    assert!(verse(&h, 60).is_none_or(|v| v.top() > 900.0), "the last verse is out of view at first");
+    // Tab to the first verse of the chapter's text
+    let mut found = false;
+    for _ in 0..120 {
+        h.press(Key::Tab);
+        let Some(id) = h.ctx.memory(|m| m.focused()) else { continue };
+        let r = h.ctx.read_response(id).unwrap();
+        if verse(&h, 1).is_some_and(|v| r.rect.contains(v.center())) {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "Tab reaches the first verse");
+    let mut moved = 0;
+    let mut last = None;
+    for _ in 0..40 {
+        h.press(Key::ArrowDown);
+        // (a scroll is animated)
+        for _ in 0..20 {
+            h.frame(vec![]);
+        }
+        let id = h.ctx.memory(|m| m.focused()).expect("a verse keeps the focus");
+        let r = h.ctx.read_response(id).unwrap();
+        assert!(
+            r.interact_rect.expand(0.5).contains_rect(r.rect) && r.rect.bottom() < 900.0,
+            "the focused verse is in view: {:?} shown {:?}",
+            r.rect,
+            r.interact_rect
+        );
+        if last != Some(id) {
+            moved += 1;
+            last = Some(id);
+        }
+    }
+    assert!(moved >= 30, "↓ went through the verses ({moved})");
+    assert_eq!(h.app.sel_slide, 0, "the arrows moved the focus, not the slide");
+    crate::bible::Bible::delete(&bible.meta.id);
+}
+
+/// plan (round 8): the Bible tab's word search filters ("Search in:") and its browsing
+/// ("Browse:") are each in their own frame, drawn differently.
+#[test]
+fn ui_the_bible_tabs_search_filters_and_browsing_are_told_apart() {
+    use crate::i18n::t;
+    let mut h = Harness::new();
+    let bible = long_chapter_bible(&mut h);
+    h.app.tab = crate::app::Tab::Bible;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let search = h.text_rect(&format!("🔍 {}", t("bible.filter"))).unwrap_or_else(|| panic!("{:?}", h.texts));
+    let browse = h.text_rect(&format!("📖 {}", t("bible.browse"))).unwrap_or_else(|| panic!("{:?}", h.texts));
+    let frames: Vec<eframe::egui::epaint::RectShape> = h
+        .shapes
+        .iter()
+        .filter_map(|s| match s {
+            eframe::egui::Shape::Rect(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    let own = |a: eframe::egui::Rect, b: eframe::egui::Rect| {
+        frames.iter().find(|f| f.rect.contains(a.center()) && !f.rect.contains(b.center()) && f.stroke.width > 0.0).cloned()
+    };
+    let s = own(search, browse).expect("a frame around Search in: only");
+    let b = own(browse, search).expect("a frame around Browse: only");
+    assert_ne!(s.fill, b.fill, "the two frames are filled differently");
+    assert!(s.rect.bottom() <= b.rect.top(), "Search in: comes first");
+    crate::bible::Bible::delete(&bible.meta.id);
+}
+
+/// plan (round 8): "Add whole Bible" (button, Ctrl+Shift+Enter, `bible action=add-whole`)
+/// adds an item that opens at the chapter browsed now, keeps its title, and shows any verse
+/// of the bible from its lists.
+#[test]
+fn ui_add_whole_bible_adds_a_bible_item_that_shows_any_verse() {
+    use crate::app::{ItemRef, Tab};
+    use crate::i18n::t;
+    use crate::shortcuts::{Action, KeyBinding};
+    use eframe::egui::{Key, Modifiers};
+    let mut h = Harness::new();
+    let (bible, _r) = typing_bible(&mut h);
+    // a second translation of the same language
+    for b in crate::bible::list_bibles().iter().filter(|b| b.name == "Typing EN 2") {
+        crate::bible::Bible::delete(&b.id);
+    }
+    let mut meta = crate::bible::new_meta("Typing EN 2", "TY2", "");
+    meta.language = "en".into();
+    let other = crate::bible::Bible::new(meta, bible.books.clone());
+    other.save().unwrap();
+    h.app.bible.bibles = crate::bible::list_bibles();
+    h.app.bible_cache.clear();
+    h.app.service.items.clear();
+    h.app.sel_item = None;
+    // browsing Exodus 2
+    h.app.tab = Tab::Bible;
+    h.app.bible.book = 1;
+    h.app.bible.chapter = 1;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let button = h.text_rect(&t("bible.add_whole")).unwrap_or_else(|| panic!("{:?}", h.texts));
+    h.frame(click_at(button.center()));
+    h.frame(vec![]);
+    assert_eq!(h.app.service.items.len(), 1, "the button adds an item");
+    let item = h.app.service.items[0].clone();
+    let ItemKind::Bible(p) = &item.kind else { panic!("{:?}", item.kind) };
+    assert!(p.whole);
+    assert_eq!(item.title(), format!("{} (TYP)", t("bible.whole_bible")));
+    assert_eq!(p.verses.iter().map(|v| (v.book_number, v.chapter, v.verse)).collect::<Vec<_>>(), vec![(2, 2, 1), (2, 2, 2), (2, 2, 3)]);
+    // Ctrl+Shift+Enter in the Bible tab, and the command
+    h.frame(key(Key::Enter, Modifiers::COMMAND | Modifiers::SHIFT));
+    h.frame(vec![]);
+    assert_eq!(h.app.service.items.len(), 2, "Ctrl+Shift+Enter adds it");
+    assert!(matches!(&h.app.service.items[1].kind, ItemKind::Bible(p) if p.whole));
+    let out = cmd(&mut h, "bible add-whole").unwrap();
+    assert!(out.contains(&t("bible.whole_bible")), "{out}");
+    assert_eq!(h.app.service.items.len(), 3);
+    // in the Service tab: another translation keeps the title
+    h.app.tab = Tab::Service;
+    h.app.select(ItemRef::Service(0), 0);
+    h.frame(vec![]);
+    cmd(&mut h, "bible-item translation=TY2").unwrap();
+    assert_eq!(h.app.service.items[0].title(), format!("{} (TY2)", t("bible.whole_bible")), "the title stays");
+    // any verse of the bible is shown from it: Titus 1:2 goes live
+    h.app.set_live_mode(true);
+    cmd(&mut h, "bible-item book=Titus chapter=1 verse=2").unwrap();
+    h.frame(vec![]);
+    let live = format!("{:?}", h.app.live);
+    assert!(live.contains("And the word 56 1 2"), "{live}");
+    // the shortcut is listed in Settings, in both languages
+    assert!(crate::shortcuts::Action::ALL.contains(&Action::AddWholeBible));
+    assert_eq!(h.app.settings.shortcuts.bindings(Action::AddWholeBible), vec![KeyBinding::ctrl_shift(Key::Enter)]);
+    cmd(&mut h, "show-tab settings section=marks").unwrap();
+    h.frame(vec![]);
+    // the list of shortcuts is scrolled through (only what is in view is drawn)
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        h.press(Key::PageDown);
+        h.frame(vec![]);
+        seen.extend(h.texts.iter().cloned());
+    }
+    let at = seen.iter().position(|x| x == &t("action.AddWholeBible")).unwrap_or_else(|| panic!("{seen:?}"));
+    assert!(seen[at + 1..].iter().take(3).any(|x| x.starts_with("Ctrl+Shift+Enter")), "{:?}", &seen[at..at + 4]);
+    for lang in ["en", "cs"] {
+        crate::i18n::set_language(lang);
+        for k in ["action.AddWholeBible", "bible.add_whole", "bible.add_whole_hint", "bible.whole_bible", "bible.browse_hint"] {
+            assert_ne!(t(k), k, "{lang}: {k}");
+        }
+    }
+    crate::i18n::set_language("en");
+    assert_eq!(crate::i18n::t("bible.whole_bible"), "Whole Bible");
+    crate::bible::Bible::delete(&other.meta.id);
+    crate::bible::Bible::delete(&bible.meta.id);
 }

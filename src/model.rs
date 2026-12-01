@@ -329,6 +329,75 @@ impl Song {
         if ordered.is_empty() { self.parts.iter().collect() } else { ordered }
     }
 
+    /// The song's slides (as made from [`Self::ordered_parts`], each part's pages in turn) in
+    /// the order of its rows (cells), as the editors list them: each part that is sung once, at
+    /// the first time it is sung, its pages in turn. A part not sung has no slide; a part sung
+    /// again adds nothing. The slide keys step through this (cell to cell one by one).
+    pub fn cell_walk(&self) -> Vec<usize> {
+        let shown = self.shown_columns();
+        // where each sung part starts among the slides, and its number of pages
+        let mut runs: Vec<(&SongPart, usize, usize)> = Vec::new();
+        let mut at = 0;
+        for part in self.ordered_parts() {
+            let n = part.column_pages(&shown).len();
+            runs.push((part, at, n));
+            at += n;
+        }
+        let mut walk = Vec::new();
+        for part in &self.parts {
+            if let Some((_, start, n)) = runs.iter().find(|(p, _, _)| std::ptr::eq(*p, part)) {
+                walk.extend(*start..*start + *n);
+            }
+        }
+        walk
+    }
+
+    /// The slide the slide keys go to from slide `current` (see [`Self::cell_walk`]): the next /
+    /// previous cell, `None` at the last / first one. A slide of a part sung again counts as
+    /// the same page of its first time.
+    pub fn cell_step(&self, current: usize, forward: bool) -> Option<usize> {
+        let walk = self.cell_walk();
+        let shown = self.shown_columns();
+        // the part and page of `current`, then the same page the first time that part is sung
+        let mut at = 0;
+        let mut same = None;
+        let mut first_start: Vec<(&SongPart, usize)> = Vec::new();
+        for part in self.ordered_parts() {
+            let n = part.column_pages(&shown).len();
+            let start = match first_start.iter().find(|(p, _)| std::ptr::eq(*p, part)) {
+                Some((_, s)) => *s,
+                None => {
+                    first_start.push((part, at));
+                    at
+                }
+            };
+            if (at..at + n).contains(&current) {
+                same = Some(start + (current - at));
+                break;
+            }
+            at += n;
+        }
+        let pos = same.and_then(|s| walk.iter().position(|&w| w == s));
+        match pos {
+            Some(k) if forward => walk.get(k + 1).copied(),
+            Some(k) => k.checked_sub(1).and_then(|k| walk.get(k).copied()),
+            None => walk.first().copied(),
+        }
+    }
+
+    /// The row (index into [`Self::parts`]) each of the song's slides (as made from
+    /// [`Self::ordered_parts`], each part's pages in turn) shows. Two rows with the same code
+    /// (e.g. two `V1` rows) each have their own slides.
+    pub fn slide_rows(&self) -> Vec<usize> {
+        let shown = self.shown_columns();
+        let mut rows = Vec::new();
+        for part in self.ordered_parts() {
+            let row = self.parts.iter().position(|p| std::ptr::eq(p, part)).unwrap_or(0);
+            rows.extend(std::iter::repeat_n(row, part.column_pages(&shown).len()));
+        }
+        rows
+    }
+
     pub fn footer(&self) -> String {
         let mut f = self.title.clone();
         if !self.author.is_empty() {
@@ -391,6 +460,47 @@ impl Song {
     pub fn next_number(&self, tag: &str) -> u32 {
         self.parts.iter().filter(|p| p.tag == tag).map(|p| p.number.max(1)).max().map(|n| n + 1).unwrap_or(1)
     }
+
+    /// Adds an empty row (part) with the mark `tag`, numbered as the Songs tab does: verses
+    /// from 1, the first of another mark without a number (C, then C2, …).
+    pub fn add_row(&mut self, tag: &str) {
+        let number = self.next_number(tag);
+        let number = if tag != "V" && number == 1 { 0 } else { number };
+        self.parts.push(SongPart { tag: tag.to_string(), number, text: String::new(), translations: Vec::new() });
+    }
+
+    /// The rows as the `song-item` command lists them: `n. CODE: column 1 | column 2`, a line
+    /// break in a text shown as ` / `.
+    pub fn rows_listing(&self) -> String {
+        let columns = self.column_count();
+        self.parts
+            .iter()
+            .enumerate()
+            .map(|(n, part)| {
+                let texts: Vec<String> = (0..columns).map(|c| part.column_text(c).replace('\n', " / ")).collect();
+                format!("{}. {}: {}", n + 1, part.code(), texts.join(" | "))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// A file size for people: `1.5 kB`, `315 MB` (powers of 1000).
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "kB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else if value < 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -428,6 +538,10 @@ pub struct Passage {
     /// Their abbreviations (for the reference under the text).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_versions: Vec<String>,
+    /// The whole bible (Bible tab › Add whole Bible): its verses are only the chapter it
+    /// opens at; any verse of the bible is shown from its lists. Its title stays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
 }
 
 impl Passage {
@@ -654,6 +768,7 @@ pub struct TextScene {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TextStyle {
     pub background: Rgba,
     pub color: Rgba,
@@ -706,7 +821,7 @@ impl Default for TextStyle {
             color: Rgba::WHITE,
             max_font_size: 64.0,
             footer_size: 32.0,
-            show_footer: true,
+            show_footer: false,
             shadow: true,
             text_valign: VAlign::Middle,
             text_halign: HAlign::Center,

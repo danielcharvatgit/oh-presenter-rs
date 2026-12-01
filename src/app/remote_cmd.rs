@@ -2,8 +2,10 @@
 //! carried out as the buttons of the program do it.
 
 use super::{App, Dialog, ItemRef, OutputChange, Tab};
+use crate::i18n::{t, tf};
 use crate::model::*;
 use crate::remote;
+use crate::storage;
 use eframe::egui;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -284,12 +286,13 @@ impl App {
                 self.rename_item(i, text(args, "name"));
                 Ok(format!("renamed to {}", self.service.items[i].title()))
             }
-            "move-up" | "move-down" | "duplicate-item" | "remove-item" => {
+            "move-up" | "move-down" | "duplicate-item" | "edit-item" | "remove-item" => {
                 let i = self.selected_index()?;
                 let act = match name {
                     "move-up" => "up",
                     "move-down" => "down",
                     "duplicate-item" => "dup",
+                    "edit-item" => "edit",
                     _ => "remove",
                 };
                 self.item_action(i, act);
@@ -380,8 +383,22 @@ impl App {
                 Ok("alert stopped".into())
             }
             "show-tab" => {
+                let section = text(args, "section");
+                let section = if section.is_empty() {
+                    None
+                } else if text(args, "tab") != "settings" {
+                    return Err("section= is for tab=settings".into());
+                } else {
+                    Some(super::SettingsSection::from_command_name(section).ok_or_else(|| format!("no settings section {section:?}"))?)
+                };
                 self.tab = tab_named(text(args, "tab"));
-                Ok(format!("{:?}", self.tab))
+                match section {
+                    Some(s) => {
+                        self.settings_section = s;
+                        Ok(format!("{:?} › {}", self.tab, t(s.label_key())))
+                    }
+                    None => Ok(format!("{:?}", self.tab)),
+                }
             }
             "list-songs" => {
                 let q = crate::storage::fold(text(args, "search"));
@@ -398,6 +415,20 @@ impl App {
                 let list: Vec<&str> = self.lib.designs.iter().map(|d| d.name.as_str()).collect();
                 Ok(if list.is_empty() { "no designs".into() } else { list.join("\n") })
             }
+            "import-bible" => {
+                let f = PathBuf::from(text(args, "file"));
+                if !f.is_file() {
+                    return Err(format!("no such file: {}", f.display()));
+                }
+                // OpenLP bible databases are not read whole (no limit), the others are
+                let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if ext != "sqlite" && ext != "db" {
+                    storage::check_size(&f, storage::MAX_DOCUMENT)?;
+                }
+                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.import_bible_files(vec![f]);
+                Ok(tf("bible.import_started", &[("file", &name)]))
+            }
             "list-bibles" => {
                 let cur = self.bible.current.as_ref().map(|b| b.meta.id.clone());
                 let list: Vec<String> = self
@@ -411,6 +442,7 @@ impl App {
             "bible" => self.bible_command(args),
             "list-bible-books" => self.list_bible_books(args),
             "bible-item" => self.bible_item_command(args),
+            "song-item" => self.song_item_command(args, ctx),
             "set-background" => self.set_background_command(args),
             "status" => Ok(self.status_text()),
             "get-settings" => serde_json::to_string_pretty(&self.settings).map_err(|e| e.to_string()),
@@ -582,6 +614,7 @@ impl App {
                 self.bible_show_live();
                 Ok(self.status_text())
             }
+            "add-whole" => self.add_whole_bible().map(|title| format!("added {title}")),
             _ => {
                 let p = self.bible_selected_passage().ok_or("nothing found to add (bible search <query> first)")?;
                 let r = p.reference.clone();
@@ -608,7 +641,7 @@ impl App {
             crate::i18n::set_language(&self.settings.language);
         }
         if theme_changed {
-            ctx.set_visuals(if self.settings.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() });
+            App::apply_style(ctx, &self.settings);
         }
         self.save_settings();
         Ok(format!("{key} set"))
@@ -647,15 +680,46 @@ impl App {
             }
             self.bible_item_language(r, &code, on);
         }
+        let search = text(args, "search");
+        if !search.is_empty() {
+            let found = self.bible_item_search(r, search)?;
+            return Ok(if found.is_empty() { "nothing to search for".into() } else { found });
+        }
+        // a book of the lists (as typing its first letters there)
+        let book_arg = text(args, "book");
+        let mut book_number = None;
+        if !book_arg.is_empty() {
+            let id = self.passage_bible_id(&p).ok_or("the passage's bible is not installed")?;
+            let bible = self.cached_bible(&id).ok_or("the passage's bible cannot be read")?;
+            let lang = crate::i18n::current_language();
+            let names: Vec<String> = (0..bible.books.len()).map(|i| bible.book_name(i, &lang)).collect();
+            let i = bible
+                .find_book(book_arg, &lang)
+                .or_else(|| super::keynav::type_to_find(book_arg, &names, None))
+                .ok_or_else(|| format!("no book {book_arg:?} in this bible (list-bible-books)"))?;
+            let b = &bible.books[i];
+            book_number = Some(b.number);
+            let first = b.chapters.first().map(|c| c.number);
+            let nav = self.nav_for(r);
+            nav.book = Some(b.number);
+            nav.chapter = first;
+            self.scroll_pending = true;
+        }
         let chapter = args.get("chapter").and_then(Value::as_u64).map(|n| n as u32);
         let verse = args.get("verse").and_then(Value::as_u64).map(|n| n as u32);
         if chapter.is_some() || verse.is_some() {
-            let (book, now_chapter, _) = self.bible_now(r).ok_or("the passage has no verse numbers")?;
-            let chapter = chapter.unwrap_or(now_chapter);
+            let (now_book, now_chapter, _) = self.bible_now(r).ok_or("the passage has no verse numbers")?;
+            let book = book_number.unwrap_or(now_book);
+            let chapter = chapter.unwrap_or(if book_number.is_some() { 1 } else { now_chapter });
             let verse = verse.unwrap_or(1);
-            if !self.bible_item_show_verse(r, book, chapter, verse) {
+            // as a click on the verse: live mode off — chosen only (go-live shows it)
+            if !self.bible_item_click_verse(r, book, chapter, verse) {
                 return Err(format!("no verse {chapter}:{verse} in this book"));
             }
+        }
+        if flag(args, "pin") {
+            let (reference, pinned) = self.pin_bible_item(r).ok_or("the passage's bible is not installed")?;
+            return Ok(format!("{reference} {}", if pinned { "pinned" } else { "unpinned" }));
         }
         // what it shows now
         let p = match self.item(r).map(|it| &it.kind) {
@@ -682,6 +746,122 @@ impl App {
             None => "-".into(),
         };
         Ok(format!("passage: {}\nshown: {}\nnow: {now}\n{}", p.reference, shown.join(", "), self.status_text()))
+    }
+
+    /// `song-item`: the rows of the selected song item, a row's text, a new row (as the
+    /// song's texts in the Service tab's middle column).
+    fn song_item_command(&mut self, args: &Args, ctx: &egui::Context) -> Result<String, String> {
+        let i = self.selected_index()?;
+        let ItemKind::Song(mut song) = self.service.items[i].kind.clone() else {
+            return Err("the selected item is not a song".into());
+        };
+        if flag(args, "update") {
+            self.update_song_from_library(&song.id);
+            if let ItemKind::Song(s) = &self.service.items[i].kind {
+                song = s.clone();
+            }
+        }
+        // a mark key (V, C, …): the first slide of a name, the next name (see mark_target)
+        let mark = text(args, "mark").trim().to_uppercase();
+        if !mark.is_empty() {
+            if self.settings.mark(&mark).is_none() {
+                let codes: Vec<&str> = self.settings.marks.iter().map(|m| m.code.as_str()).collect();
+                return Err(format!("no slide mark {mark:?} (marks: {})", codes.join(", ")));
+            }
+            let slides = self.slides_of(ItemRef::Service(i));
+            let at = super::mark_target(&slides, self.sel_slide, &mark, None)
+                .ok_or_else(|| tf("service.no_mark", &[("mark", &self.settings.mark_name(&mark))]))?;
+            self.select(ItemRef::Service(i), at);
+            return Ok(format!("slide {} ({})", at + 1, self.slide_label(&slides[at])));
+        }
+        // the selected cell, as in the Service tab: select (a click), copy, edit (their keys)
+        let (select, copy, edit) = (flag(args, "select"), flag(args, "copy"), flag(args, "edit"));
+        if select || copy || edit {
+            let row = args.get("row").and_then(Value::as_i64);
+            let column = args.get("column").and_then(Value::as_i64);
+            if select || (copy && row.is_some()) {
+                let row = row.ok_or("select=true needs row= (and column=, default 1)")?;
+                let column = column.unwrap_or(1);
+                if row < 1 || column < 1 {
+                    return Err(format!("row {row}, column {column}: they are numbered from 1"));
+                }
+                if select {
+                    // as a click: in live mode its row is projected too
+                    self.click_cell(row as usize - 1, column as usize - 1)?;
+                } else {
+                    self.select_cell(row as usize - 1, column as usize - 1)?;
+                }
+            }
+            let mut out = Vec::new();
+            if select {
+                let (r, c) = self.service_cell.unwrap_or_default();
+                out.push(format!("cell row {} column {} selected", r + 1, c + 1));
+            }
+            if copy {
+                let text = self.cell_text().ok_or_else(|| t("service.no_cell"))?;
+                ctx.copy_text(text.clone());
+                out.push(format!("copied: {text}"));
+            }
+            if edit {
+                if self.cell_text().is_none() {
+                    return Err(t("service.no_cell"));
+                }
+                if let Some(key) = self.service_song_lock(&song) {
+                    return Err(t(key));
+                }
+                self.service_cell_editing = false;
+                self.toggle_cell_edit();
+                out.push("editing the cell (type into it in the Service tab)".into());
+            }
+            return Ok(out.join("\n"));
+        }
+        let row = args.get("row").and_then(Value::as_i64);
+        let add = text(args, "add").trim().to_uppercase();
+        let has_text = args.get("text").is_some();
+        if row.is_some() || has_text || !add.is_empty() {
+            if let Some(key) = self.service_song_lock(&song) {
+                return Err(t(key));
+            }
+            if !add.is_empty() {
+                if self.settings.mark(&add).is_none() {
+                    let codes: Vec<&str> = self.settings.marks.iter().map(|m| m.code.as_str()).collect();
+                    return Err(format!("no slide mark {add:?} (marks: {})", codes.join(", ")));
+                }
+                song.add_row(&add);
+            }
+            if row.is_some() || has_text {
+                let row = row.ok_or("text= needs row=")?;
+                let n = song.parts.len() as i64;
+                if row < 1 || row > n {
+                    return Err(format!("row {row}: the song has rows 1–{n}"));
+                }
+                let column = args.get("column").and_then(Value::as_i64).unwrap_or(1);
+                let columns = song.column_count() as i64;
+                if column < 1 || column > columns {
+                    return Err(format!("column {column}: the song has columns 1–{columns} (more are added in the Songs tab)"));
+                }
+                if !has_text {
+                    return Err("row= needs text=".into());
+                }
+                *song.parts[(row - 1) as usize].column_text_mut((column - 1) as usize) = text(args, "text").to_string();
+            }
+            self.service_song_changed(song.clone());
+            if !add.is_empty() {
+                // as the Add buttons: the new row's first cell is being edited
+                self.edit_new_row(i, song.parts.len() - 1);
+            }
+        }
+        let names: Vec<String> =
+            (0..song.column_count()).map(|c| song.columns.get(c).map(|c| c.name.clone()).unwrap_or_else(|| format!("{}", c + 1))).collect();
+        let mut out = format!("{} — columns: {}", song.title, names.join(" | "));
+        if let Some(key) = self.service_song_lock(&song) {
+            out.push_str(&format!("\n(read-only: {})", t(key)));
+        }
+        if !song.parts.is_empty() {
+            out.push('\n');
+            out.push_str(&song.rows_listing());
+        }
+        Ok(out)
     }
 
     /// `set-background`: the service's or the selected item's background picture.

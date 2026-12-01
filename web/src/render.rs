@@ -24,24 +24,73 @@ pub struct TextureCache {
 impl TextureCache {
     pub fn add_media(&mut self, name: &str, bytes: Vec<u8>) {
         self.map.remove(name);
+        self.map.remove(&format!("{name}{BLURRED}"));
         self.media.insert(name.to_string(), std::rc::Rc::new(bytes));
     }
 
     pub fn get(&mut self, ctx: &egui::Context, name: &str) -> Option<TextureHandle> {
-        if let Some(t) = self.map.get(name) {
+        self.load(ctx, name, false)
+    }
+
+    /// The picture `name` softly blurred (see [`blurred`]).
+    pub fn get_blurred(&mut self, ctx: &egui::Context, name: &str) -> Option<TextureHandle> {
+        self.load(ctx, name, true)
+    }
+
+    fn load(&mut self, ctx: &egui::Context, name: &str, blur: bool) -> Option<TextureHandle> {
+        let key = if blur { format!("{name}{BLURRED}") } else { name.to_string() };
+        if let Some(t) = self.map.get(&key) {
             return t.clone();
         }
         // not (yet) loaded: no picture, and no cached miss
         let bytes = self.media.get(name)?.clone();
         let tex = image::load_from_memory(&bytes).ok().map(|img| {
             let max = ctx.input(|i| i.max_texture_side).min(4096) as u32;
-            let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
-            let rgba = img.to_rgba8();
+            let rgba = picture_pixels(&img, blur, max);
             let size = [rgba.width() as usize, rgba.height() as usize];
-            ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
+            ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
         });
-        self.map.insert(name.to_string(), tex.clone());
+        self.map.insert(key, tex.clone());
         tex
+    }
+}
+
+/// Added to a picture's name for its blurred copy in the cache.
+const BLURRED: &str = "#blurred";
+
+/// Longest side of a blurred picture (a bigger one would only be blurred more slowly).
+const BLUR_SIDE: u32 = 256;
+
+/// A softly blurred, small copy of a picture (drawn under texts that stay readable on it).
+pub fn blurred(img: &image::DynamicImage) -> image::RgbaImage {
+    let small = img.thumbnail(BLUR_SIDE, BLUR_SIDE).to_rgba8();
+    let sigma = (small.width().max(small.height()) as f32 / 40.0).max(1.5);
+    image::imageops::fast_blur(&small, sigma)
+}
+
+/// The pixels of a picture's texture: blurred, or at most `max` pixels on a side.
+fn picture_pixels(img: &image::DynamicImage, blur: bool, max: u32) -> image::RgbaImage {
+    if blur {
+        blurred(img)
+    } else if img.width() > max || img.height() > max {
+        img.thumbnail(max, max).to_rgba8()
+    } else {
+        img.to_rgba8()
+    }
+}
+
+/// The part of a picture with aspect ratio `picture` (width / height) that fills a rect of
+/// aspect ratio `rect` without stretching (the middle; the rest is cut off).
+pub fn cover_uv(picture: f32, rect: f32) -> Rect {
+    if !(picture > 0.0 && rect > 0.0) {
+        return Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+    }
+    if picture > rect {
+        let w = rect / picture;
+        Rect::from_min_max(Pos2::new((1.0 - w) / 2.0, 0.0), Pos2::new((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = picture / rect;
+        Rect::from_min_max(Pos2::new(0.0, (1.0 - h) / 2.0), Pos2::new(1.0, (1.0 + h) / 2.0))
     }
 }
 

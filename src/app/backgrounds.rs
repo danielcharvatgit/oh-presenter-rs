@@ -10,6 +10,9 @@ use crate::model::*;
 use eframe::egui;
 use std::path::Path;
 
+/// Height of the picture's preview on its "Change picture" button.
+pub const PREVIEW_H: f32 = 24.0;
+
 /// Whose background picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackgroundTarget {
@@ -82,12 +85,31 @@ impl App {
     }
 
     /// A row with a background picture's buttons.
-    fn background_row(&mut self, ui: &mut egui::Ui, label: String, hint: String, target: BackgroundTarget, has: bool) {
+    fn background_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: String,
+        hint: String,
+        target: BackgroundTarget,
+        pic: Option<&BackgroundPicture>,
+    ) {
         let mut clear = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(label).on_hover_text(hint);
+            let has = pic.is_some();
             let choose = if has { t("background.change") } else { t("background.choose") };
-            if ui.button(format!("🖼 {choose}")).clicked() {
+            // with a picture chosen, the button shows a small preview of it instead of the icon
+            let preview = pic.and_then(|pic| {
+                let tex = self.textures.get(ui.ctx(), &pic.media)?;
+                let ratio = if pic.height > 0 { pic.width as f32 / pic.height as f32 } else { CANVAS_W / CANVAS_H };
+                let h = PREVIEW_H;
+                Some(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(egui::vec2((h * ratio).clamp(h * 0.5, h * 3.0), h)))
+            });
+            let button = match preview {
+                Some(img) => egui::Button::image_and_text(img, choose),
+                None => egui::Button::new(format!("🖼 {choose}")),
+            };
+            if ui.add(button).clicked() {
                 self.choose_background(target.clone());
             }
             if has && ui.button(format!("✖ {}", t("background.remove"))).clicked() {
@@ -101,8 +123,8 @@ impl App {
 
     /// The service's background picture (Service tab, under the service list).
     pub(super) fn service_background_options(&mut self, ui: &mut egui::Ui) {
-        let has = self.service.background.is_some();
-        self.background_row(ui, t("background.service"), t("background.service_hint"), BackgroundTarget::Service, has);
+        let pic = self.service.background.clone();
+        self.background_row(ui, t("background.service"), t("background.service_hint"), BackgroundTarget::Service, pic.as_ref());
     }
 
     /// The selected item's background picture (Service tab, over its slides). Videos and
@@ -118,7 +140,7 @@ impl App {
         if !fits && it.background.is_none() {
             return;
         }
-        let (id, has) = (it.id.clone(), it.background.is_some());
-        self.background_row(ui, t("background.item"), t("background.item_hint"), BackgroundTarget::Item(id), has);
+        let (id, pic) = (it.id.clone(), it.background.clone());
+        self.background_row(ui, t("background.item"), t("background.item_hint"), BackgroundTarget::Item(id), pic.as_ref());
     }
 }

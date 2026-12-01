@@ -14,7 +14,12 @@ use std::path::Path;
 
 pub use crate::song_formats::*;
 
-fn read_zip(path: &Path) -> Res<Vec<(String, Vec<u8>)>> {
+/// Reads a zip file. With `own_media` (the program's own services, designs and backups) the
+/// media entries (`media/<name>`) go into the media store part by part, so big videos never
+/// have to fit into memory; every other entry is read whole, after a size check
+/// ([`storage::MAX_DOCUMENT`]). OpenLP services keep their files under their original paths
+/// (`media/usb/pic.png` too): they are read like the rest.
+fn read_zip(path: &Path, own_media: bool) -> Res<Vec<(String, Vec<u8>)>> {
     let file = std::fs::File::open(path).map_err(err)?;
     let mut zip = zip::ZipArchive::new(file).map_err(err)?;
     let mut out = Vec::new();
@@ -24,25 +29,69 @@ fn read_zip(path: &Path) -> Res<Vec<(String, Vec<u8>)>> {
             continue;
         }
         let name = f.name().map_err(err)?.to_string();
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(err)?;
-        out.push((name, buf));
+        // the media store's names: a content hash and an extension, never a path
+        if let Some(m) = name.strip_prefix("media/").filter(|m| own_media && is_media_name(m)) {
+            storage::store_media_stream(m, &mut f).map_err(err)?;
+            continue;
+        }
+        out.push((name.clone(), read_entry(&name, f.size(), &mut f)?));
     }
     Ok(out)
 }
 
-fn write_zip(path: &Path, entries: &[(String, Vec<u8>)]) -> Res<()> {
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for (name, bytes) in entries {
-            zip.start_file(name.as_str(), opts).map_err(err)?;
-            zip.write_all(bytes).map_err(err)?;
-        }
-        zip.finish().map_err(err)?;
+/// A file name of the media store (no folders, nothing hidden).
+fn is_media_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\'])
+}
+
+/// An archive entry read whole: refused when it says (`declared`) or turns out to be bigger
+/// than [`storage::MAX_DOCUMENT`].
+fn read_entry(name: &str, declared: u64, reader: &mut dyn Read) -> Res<Vec<u8>> {
+    let max = storage::MAX_DOCUMENT;
+    if declared > max {
+        return Err(storage::too_big(name, declared, max));
     }
-    storage::write_atomic(path, &buf.into_inner(), true).map_err(err)
+    let mut buf = Vec::new();
+    reader.take(max + 1).read_to_end(&mut buf).map_err(err)?;
+    if buf.len() as u64 > max {
+        return Err(storage::too_big(name, buf.len() as u64, max));
+    }
+    Ok(buf)
+}
+
+/// What goes into a zip file: bytes, or a file on disk (copied part by part).
+enum Entry {
+    Bytes(String, Vec<u8>),
+    File(String, std::path::PathBuf),
+}
+
+fn write_zip(path: &Path, entries: &[Entry]) -> Res<()> {
+    storage::write_atomic_with(path, true, &mut |file| {
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for entry in entries {
+            match entry {
+                Entry::Bytes(name, bytes) => {
+                    zip.start_file(name.as_str(), opts)?;
+                    zip.write_all(bytes)?;
+                }
+                Entry::File(name, from) => {
+                    // media of a service that is not there any more is left out (as before);
+                    // a file that is there but cannot be read is an error
+                    if !from.exists() {
+                        continue;
+                    }
+                    let mut f = std::fs::File::open(from)?;
+                    // big media (videos) may be more than 4 GB, also once compressed (with a margin)
+                    zip.start_file(name.as_str(), opts.large_file(f.metadata()?.len() >= (u32::MAX as u64) - (64 << 20)))?;
+                    std::io::copy(&mut f, &mut zip)?;
+                }
+            }
+        }
+        zip.finish()?;
+        Ok(())
+    })
+    .map_err(err)
 }
 
 /// Imports a song file, choosing the format by extension / content.
@@ -53,7 +102,7 @@ pub fn import_song_file(path: &Path) -> Res<Vec<Song>> {
         "sqlite" | "db" => import_openlp_songs_db(path),
         "ohdata" => import_ohdata(path),
         _ => {
-            let bytes = std::fs::read(path).map_err(err)?;
+            let bytes = storage::read_limited(path, storage::MAX_DOCUMENT)?;
             let text = String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string();
             if text.trim_start().starts_with('<') {
                 Ok(vec![song_from_openlyrics(&text)?])
@@ -131,7 +180,7 @@ pub fn import_openlp_songs_db(path: &Path) -> Res<Vec<Song>> {
 
 /// `.ohdata`: `[{id, name, data: [{id, name, value}]}]` — each data set becomes a song.
 pub fn import_ohdata(path: &Path) -> Res<Vec<Song>> {
-    let v: Value = serde_json::from_slice(&std::fs::read(path).map_err(err)?).map_err(err)?;
+    let v: Value = serde_json::from_slice(&storage::read_limited(path, storage::MAX_DOCUMENT)?).map_err(err)?;
     Ok(songs_from_datasets(&v))
 }
 
@@ -225,14 +274,14 @@ fn legacy_cache_image(src: &str) -> Option<String> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)?;
     let name = base_name(src);
     let path = home.join(".oh-presenter/cache/files").join(name);
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = storage::read_limited(&path, storage::MAX_PICTURE).ok()?;
     // cached files lost their extension ("photo_jpg"), guess it from the name
     let ext = name.rsplit('_').next().unwrap_or("png");
     store_media_bytes(&bytes, ext).ok()
 }
 
 pub fn import_ohcanvas(path: &Path) -> Res<Design> {
-    let v: Value = serde_json::from_slice(&std::fs::read(path).map_err(err)?).map_err(err)?;
+    let v: Value = serde_json::from_slice(&storage::read_limited(path, storage::MAX_DOCUMENT)?).map_err(err)?;
     let doc = canvas_from_fabric(&v, &mut |src| legacy_cache_image(src));
     Ok(Design { id: make_id(), name: path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), doc })
 }
@@ -244,8 +293,8 @@ pub fn import_ohpres(path: &Path) -> Res<Service> {
     for entry in archive.entries().map_err(err)? {
         let mut e = entry.map_err(err)?;
         let name = e.path().map_err(err)?.to_string_lossy().to_string();
-        let mut buf = Vec::new();
-        e.read_to_end(&mut buf).map_err(err)?;
+        let declared = e.header().size().unwrap_or(0);
+        let buf = read_entry(&name, declared, &mut e)?;
         files.insert(base_name(&name).to_string(), buf);
     }
     let slides: Value = serde_json::from_slice(files.get("slides.json").ok_or("slides.json missing")?).map_err(err)?;
@@ -344,12 +393,8 @@ fn service_media(service: &Service) -> Vec<String> {
 }
 
 pub fn save_service(path: &Path, service: &Service) -> Res<()> {
-    let mut entries = vec![("service.json".to_string(), serde_json::to_vec_pretty(service).map_err(err)?)];
-    for m in service_media(service) {
-        if let Ok(bytes) = std::fs::read(storage::media_path(&m)) {
-            entries.push((format!("media/{m}"), bytes));
-        }
-    }
+    let mut entries = vec![Entry::Bytes("service.json".to_string(), serde_json::to_vec_pretty(service).map_err(err)?)];
+    entries.extend(service_media(service).into_iter().map(|m| Entry::File(format!("media/{m}"), storage::media_path(&m))));
     write_zip(path, &entries)
 }
 
@@ -359,31 +404,17 @@ pub fn load_service(path: &Path) -> Res<Service> {
         "osz" | "oszl" => import_osz(path),
         "ohpres" => import_ohpres(path),
         _ => {
-            let entries = read_zip(path)?;
-            let mut service = None;
-            for (name, bytes) in &entries {
-                if name == "service.json" {
-                    service = Some(serde_json::from_slice::<Service>(bytes).map_err(err)?);
-                } else if let Some(m) = name.strip_prefix("media/") {
-                    // media names are content hashes, so this never replaces a different file
-                    let target = storage::media_path(m);
-                    if !target.exists() {
-                        storage::write_atomic(&target, bytes, false).map_err(err)?;
-                    }
-                }
-            }
-            service.ok_or_else(|| "service.json missing".into())
+            // the media went into the media store while reading
+            let entries = read_zip(path, true)?;
+            let (_, json) = entries.iter().find(|(name, _)| name == "service.json").ok_or("service.json missing")?;
+            serde_json::from_slice::<Service>(json).map_err(err)
         }
     }
 }
 
 pub fn export_design(path: &Path, design: &Design) -> Res<()> {
-    let mut entries = vec![("design.json".to_string(), serde_json::to_vec_pretty(design).map_err(err)?)];
-    for m in design.doc.media() {
-        if let Ok(bytes) = std::fs::read(storage::media_path(m)) {
-            entries.push((format!("media/{m}"), bytes));
-        }
-    }
+    let mut entries = vec![Entry::Bytes("design.json".to_string(), serde_json::to_vec_pretty(design).map_err(err)?)];
+    entries.extend(design.doc.media().map(|m| Entry::File(format!("media/{m}"), storage::media_path(m))));
     write_zip(path, &entries)
 }
 
@@ -391,18 +422,10 @@ pub fn import_design_file(path: &Path) -> Res<Design> {
     if ext_of(&path.to_string_lossy()) == "ohcanvas" {
         return import_ohcanvas(path);
     }
-    let mut design = None;
-    for (name, bytes) in read_zip(path)? {
-        if name == "design.json" {
-            design = Some(serde_json::from_slice::<Design>(&bytes).map_err(err)?);
-        } else if let Some(m) = name.strip_prefix("media/") {
-            let target = storage::media_path(m);
-            if !target.exists() {
-                storage::write_atomic(&target, &bytes, false).map_err(err)?;
-            }
-        }
-    }
-    design.ok_or_else(|| "design.json missing".into())
+    // the media went into the media store while reading
+    let entries = read_zip(path, true)?;
+    let (_, json) = entries.iter().find(|(name, _)| name == "design.json").ok_or("design.json missing")?;
+    serde_json::from_slice::<Design>(json).map_err(err)
 }
 
 /// Zip of the whole library: songs, designs, media, bibles and bookmarks.
@@ -411,13 +434,15 @@ pub fn export_backup(path: &Path) -> Res<usize> {
     let mut entries = Vec::new();
     for (dir, prefix) in [(p.songs(), "songs"), (p.designs(), "designs"), (p.media(), "media"), (p.bibles(), "bibles")] {
         for e in std::fs::read_dir(&dir).map_err(err)?.flatten() {
-            if e.path().is_file() {
-                entries.push((format!("{prefix}/{}", e.file_name().to_string_lossy()), std::fs::read(e.path()).map_err(err)?));
+            // not files still being written (.tmp, .part)
+            let unfinished = e.path().extension().is_some_and(|x| x == "tmp" || x == "part");
+            if e.path().is_file() && !unfinished {
+                entries.push(Entry::File(format!("{prefix}/{}", e.file_name().to_string_lossy()), e.path()));
             }
         }
     }
-    if let Ok(b) = std::fs::read(p.bookmarks_file()) {
-        entries.push(("bible_bookmarks.json".into(), b));
+    if p.bookmarks_file().is_file() {
+        entries.push(Entry::File("bible_bookmarks.json".into(), p.bookmarks_file()));
     }
     let n = entries.len();
     write_zip(path, &entries)?;
@@ -437,7 +462,7 @@ pub struct BackupReport {
 pub fn import_backup(path: &Path, lib: &mut storage::Library) -> Res<BackupReport> {
     let mut report = BackupReport::default();
     let bibles = crate::bible::list_bibles();
-    for (name, bytes) in read_zip(path)? {
+    for (name, bytes) in read_zip(path, true)? {
         if let Some(_f) = name.strip_prefix("songs/") {
             match serde_json::from_slice::<Song>(&bytes).map(|s| lib.import_song(s)) {
                 Ok(Ok(true)) => report.songs += 1,
@@ -449,11 +474,6 @@ pub fn import_backup(path: &Path, lib: &mut storage::Library) -> Res<BackupRepor
                 Ok(Ok(true)) => report.designs += 1,
                 Ok(Err(e)) => return Err(e.to_string()),
                 _ => report.skipped += 1,
-            }
-        } else if let Some(m) = name.strip_prefix("media/") {
-            let target = storage::media_path(m);
-            if !target.exists() {
-                storage::write_atomic(&target, &bytes, false).map_err(err)?;
             }
         } else if let Some(f) = name.strip_prefix("bibles/") {
             let id = f.trim_end_matches(".json").trim_end_matches(".meta");
@@ -486,7 +506,7 @@ pub fn import_backup(path: &Path, lib: &mut storage::Library) -> Res<BackupRepor
 // OpenLP service files (.osz)
 
 pub fn import_osz(path: &Path) -> Res<Service> {
-    let entries = read_zip(path)?;
+    let entries = read_zip(path, false)?;
     let (_, osj) = entries.iter().find(|(n, _)| n.ends_with(".osj")).ok_or("no .osj in service file")?;
     let items: Value = serde_json::from_slice(osj).map_err(err)?;
     let mut service = Service::default();
@@ -581,7 +601,7 @@ pub const CONVERTED_IMAGE_EXTS: &[&str] = &["heic", "heif", "hif", "avif"];
 /// Reads a picture to put into the media store: its bytes and file extension. Formats
 /// the program cannot show itself (HEIC / HEIF from phones, AVIF) are converted to PNG.
 pub fn read_image_file(path: &Path) -> Res<(Vec<u8>, String)> {
-    let bytes = std::fs::read(path).map_err(err)?;
+    let bytes = storage::read_limited(path, storage::MAX_PICTURE)?;
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let decodable = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
@@ -714,7 +734,7 @@ pub fn export_osz(path: &Path, service: &Service) -> Res<Vec<String>> {
         }}));
     }
     let osj = serde_json::to_vec(&items).map_err(err)?;
-    write_zip(path, &[("service_data.osj".into(), osj)])?;
+    write_zip(path, &[Entry::Bytes("service_data.osj".into(), osj)])?;
     Ok(skipped)
 }
 
@@ -778,5 +798,45 @@ mod tests {
         assert_eq!(doc.objects.len(), 3);
         assert_eq!(doc.objects[0].w, 100.0);
         assert_eq!(doc.objects[1].w, 100.0);
+    }
+}
+
+#[cfg(test)]
+mod zip_tests {
+    use super::*;
+
+    fn zip_with(entries: &[(&str, &[u8])]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("oh-presenter-zip-test-{}-{}.zip", std::process::id(), entries.len()));
+        let entries: Vec<Entry> = entries.iter().map(|(n, b)| Entry::Bytes(n.to_string(), b.to_vec())).collect();
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(&mut file);
+        for e in &entries {
+            if let Entry::Bytes(name, bytes) = e {
+                zip.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn openlp_files_under_media_folders_are_read_not_streamed() {
+        // OpenLP keeps a picture under its original path: /media/usb/pic.png → media/usb/pic.png
+        let path = zip_with(&[("service_data.osj", b"[]"), ("media/usb/pic.png", b"picture")]);
+        for own in [false, true] {
+            let entries = read_zip(&path, own).unwrap();
+            assert!(entries.iter().any(|(n, b)| n == "media/usb/pic.png" && b == b"picture"), "own={own}: {entries:?}");
+        }
+        assert!(import_osz(&path).is_ok());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn media_names_are_plain_file_names() {
+        assert!(is_media_name("0123456789abcdef.png"));
+        for bad in ["", "usb/pic.png", "..", ".hidden", "a\\b.png"] {
+            assert!(!is_media_name(bad), "{bad}");
+        }
     }
 }

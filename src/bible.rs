@@ -416,27 +416,34 @@ impl Bible {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        self.save_unlisted()?;
+        Self::publish(&self.meta.id)
+    }
+
+    /// The first half of [`Bible::save`] (a background import): the text is written, but the
+    /// bible is not listed ([`list_bibles`]) until [`Bible::publish`], when the program takes it.
+    pub fn save_unlisted(&self) -> std::io::Result<()> {
         let dir = paths().bibles();
         write_atomic(&dir.join(format!("{}.json", self.meta.id)), &serde_json::to_vec(self).unwrap(), false)?;
-        write_atomic(&dir.join(format!("{}.meta", self.meta.id)), &serde_json::to_vec(&self.meta).unwrap(), false)
+        write_atomic(&dir.join(format!("{}.meta.part", self.meta.id)), &serde_json::to_vec(&self.meta).unwrap(), false)
+    }
+
+    /// Lists a bible written by [`Bible::save_unlisted`].
+    pub fn publish(id: &str) -> std::io::Result<()> {
+        let dir = paths().bibles();
+        std::fs::rename(dir.join(format!("{id}.meta.part")), dir.join(format!("{id}.meta")))
     }
 
     pub fn load(id: &str) -> Option<Bible> {
         let bytes = std::fs::read(paths().bibles().join(format!("{id}.json"))).ok()?;
-        let mut bible: Bible = serde_json::from_slice(&bytes).ok()?;
-        if bible.meta.language.is_empty() {
-            // bibles imported before languages were recorded
-            bible.meta.language = bible.guess_language();
-            if !bible.meta.language.is_empty() {
-                let _ = bible.save();
-            }
-        }
-        Some(bible)
+        serde_json::from_slice(&bytes).ok()
     }
 
     pub fn delete(id: &str) {
         let _ = std::fs::remove_file(paths().bibles().join(format!("{id}.json")));
         let _ = std::fs::remove_file(paths().bibles().join(format!("{id}.meta")));
+        // left by an import that did not finish
+        let _ = std::fs::remove_file(paths().bibles().join(format!("{id}.meta.part")));
         SearchIndex::delete(id);
     }
 
@@ -711,16 +718,6 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
-/// Bibles listed without a language (imported by an older version) get one guessed from
-/// their text (and saved), so they can be grouped by language.
-pub fn fill_missing_languages(list: &mut [BibleMeta]) {
-    for m in list.iter_mut().filter(|m| m.language.is_empty()) {
-        if let Some(b) = Bible::load(&m.id) {
-            m.language = b.meta.language;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Import
 
@@ -743,14 +740,47 @@ fn clean(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Imports a bible file, detecting the format. `name` overrides the bible's own name.
+/// Imports a bible file, detecting the format (the program imports in the background with
+/// [`import_file_with_progress`]).
+#[cfg(test)]
 pub fn import_file(path: &Path) -> Result<Bible, String> {
+    import_file_with_progress(path, &|_, _| {})
+}
+
+/// [`import_file`], reading the file part by part and telling `progress(read, total)` (bytes)
+/// after each part (so a big bible shows how far it is). A file over
+/// [`crate::storage::MAX_DOCUMENT`] is refused before it is read.
+pub fn import_file_with_progress(path: &Path, progress: &dyn Fn(u64, u64)) -> Result<Bible, String> {
+    use std::io::Read;
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     #[cfg(feature = "sqlite")]
     if ext == "sqlite" || ext == "db" {
-        return import_openlp_sqlite(path);
+        let total = crate::storage::check_size(path, u64::MAX)?;
+        let b = import_openlp_sqlite(path);
+        progress(total, total);
+        return b;
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let max = crate::storage::MAX_DOCUMENT;
+    let total = crate::storage::check_size(path, max)?;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(total as usize);
+    let mut part = vec![0u8; 64 << 10];
+    loop {
+        let n = file.read(&mut part).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&part[..n]);
+        if bytes.len() as u64 > max {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return Err(crate::storage::too_big(&name, bytes.len() as u64, max));
+        }
+        progress(bytes.len() as u64, total.max(bytes.len() as u64));
+    }
+    if bytes.is_empty() {
+        // an empty file: read whole, too
+        progress(0, 0);
+    }
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     import_bytes(&bytes, &stem, ext == "txt")
 }

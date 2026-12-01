@@ -50,7 +50,8 @@ export function ask_persistent_storage() {
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 }
 
-export function pick_file(accept) {
+// a file bigger than `max` bytes is not read: [name, null, size]
+export function pick_file(accept, max) {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
@@ -62,6 +63,7 @@ export function pick_file(accept) {
     input.addEventListener("change", async () => {
       const f = input.files && input.files[0];
       if (!f) return finish(null);
+      if (f.size > max) return finish([f.name, null, f.size]);
       finish([f.name, new Uint8Array(await f.arrayBuffer())]);
     });
     input.addEventListener("cancel", () => finish(null));
@@ -166,7 +168,7 @@ export function register_tools(json) {
         async fn idb_del(key: &str) -> Result<JsValue, JsValue>;
         #[wasm_bindgen(js_name = ask_persistent_storage)]
         fn ask_persistent_storage_js();
-        async fn pick_file(accept: &str) -> JsValue;
+        async fn pick_file(accept: &str, max: f64) -> JsValue;
         fn download(name: &str, bytes: &[u8], mime: &str);
         #[wasm_bindgen(js_name = is_output_window)]
         fn is_output_window_js() -> bool;
@@ -271,13 +273,17 @@ export function register_tools(json) {
         idb_del(key).await.map(|_| ()).map_err(js_error)
     }
 
-    /// Lets the user choose a file (`accept`: e.g. ".xml,.txt"): its name and bytes.
-    pub async fn choose_file(accept: &str) -> Option<(String, Vec<u8>)> {
-        let v = pick_file(accept).await;
+    /// Lets the user choose a file (`accept`: e.g. ".xml,.txt"): its name and bytes, or its
+    /// name and size when it is bigger than `max` (then it is not read).
+    pub async fn choose_file(accept: &str, max: u64) -> Option<Result<(String, Vec<u8>), (String, u64)>> {
+        let v = pick_file(accept, max as f64).await;
         let a = v.dyn_ref::<js_sys::Array>()?;
         let name = a.get(0).as_string()?;
+        if let Some(size) = a.get(2).as_f64() {
+            return Some(Err((name, size as u64)));
+        }
         let bytes = a.get(1).dyn_ref::<js_sys::Uint8Array>()?.to_vec();
-        Some((name, bytes))
+        Some(Ok((name, bytes)))
     }
 
     /// Offers `bytes` as a file to save (the browser's downloads).
@@ -338,8 +344,10 @@ pub mod native {
         Ok(())
     }
     pub fn ask_persistent_storage() {}
-    pub async fn choose_file(_accept: &str) -> Option<(String, Vec<u8>)> {
-        NEXT_FILE.with(|f| f.borrow_mut().take())
+    pub async fn choose_file(_accept: &str, max: u64) -> Option<Result<(String, Vec<u8>), (String, u64)>> {
+        let (name, bytes) = NEXT_FILE.with(|f| f.borrow_mut().take())?;
+        let size = bytes.len() as u64;
+        Some(if size > max { Err((name, size)) } else { Ok((name, bytes)) })
     }
     pub fn save_file(name: &str, bytes: &[u8], _mime: &str) {
         SAVED_FILES.with(|f| f.borrow_mut().push((name.into(), bytes.to_vec())));

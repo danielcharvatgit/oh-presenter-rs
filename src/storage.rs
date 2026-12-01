@@ -85,6 +85,26 @@ pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// [`write_atomic`] for big files: `write` writes the file part by part (into a temporary
+/// file that replaces `path` once it is complete).
+pub fn write_atomic_with(path: &Path, backup: bool, write: &mut dyn FnMut(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if backup && path.exists() {
+        backup_file(path)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut file = std::fs::File::create(&tmp)?;
+    if let Err(e) = write(&mut file).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)
+}
+
 fn backup_file(path: &Path) -> io::Result<()> {
     let dir = paths().backups();
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -182,6 +202,68 @@ pub fn media_path(name: &str) -> PathBuf {
     paths().media().join(name)
 }
 
+/// Copies a media file of a service / design / backup (a zip entry) into the media store
+/// part by part, so a big video never has to fit into memory. Media names are content
+/// hashes: one that is there already is the same file.
+pub fn store_media_stream(name: &str, reader: &mut dyn io::Read) -> io::Result<()> {
+    let target = media_path(name);
+    if target.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(paths().media())?;
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
+    let copied = std::fs::File::create(&tmp).and_then(|mut f| io::copy(reader, &mut f));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, &target)
+}
+
+// ---------------------------------------------------------------------------
+// Big files: a file read whole into memory is checked first
+
+/// Files read whole and parsed in memory (bibles, songs, designs, old oh-presenter files)
+/// are refused above this size.
+pub const MAX_DOCUMENT: u64 = 256 << 20;
+/// Pictures (decoded in memory) are refused above this size.
+pub const MAX_PICTURE: u64 = 64 << 20;
+
+pub use crate::model::human_size;
+
+/// The message for a file of `size` bytes that is over `max`.
+pub fn too_big(name: &str, size: u64, max: u64) -> String {
+    crate::i18n::tf("file.too_big", &[("file", name), ("size", &human_size(size)), ("max", &human_size(max))])
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// The size of `path`, or why it is too big to be read whole (over `max`).
+pub fn check_size(path: &Path, max: u64) -> Result<u64, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > max {
+        return Err(too_big(&file_name(path), size, max));
+    }
+    Ok(size)
+}
+
+/// Reads a whole file, after checking that it is not over `max` bytes (it is not read at all
+/// then). A file that grows while it is read stops at `max` and is refused too.
+pub fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let size = check_size(path, max)?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    std::fs::File::open(path).and_then(|f| f.take(max + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(too_big(&file_name(path), bytes.len() as u64, max));
+    }
+    Ok(bytes)
+}
+
 // ---------------------------------------------------------------------------
 // Library: every song and design is its own file named by id, so saving one
 // can never replace another, even when they share a title.
@@ -271,7 +353,12 @@ impl Library {
     }
 
     pub fn save_song(&mut self, song: &Song) -> io::Result<()> {
-        write_atomic(&id_file(paths().songs(), &song.id), &serde_json::to_vec_pretty(song).unwrap(), true)?;
+        self.save_song_with_backup(song, true)
+    }
+
+    /// [`Library::save_song`]; `backup`: keep the replaced file among the backups.
+    pub fn save_song_with_backup(&mut self, song: &Song, backup: bool) -> io::Result<()> {
+        write_atomic(&id_file(paths().songs(), &song.id), &serde_json::to_vec_pretty(song).unwrap(), backup)?;
         match self.songs.iter_mut().find(|s| s.id == song.id) {
             Some(s) => *s = song.clone(),
             None => self.songs.push(song.clone()),

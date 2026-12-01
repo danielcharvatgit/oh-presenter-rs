@@ -1,10 +1,11 @@
 #!/bin/sh
 # Rebuilds all packages of oh! Presenter on Ubuntu / Debian and puts them into dist/:
-#   oh-presenter-rs_<version>-1_amd64.deb   Ubuntu / Debian package
-#   oh-presenter-rs.flatpak                 flatpak bundle
-#   oh-presenter-rs.exe                     Windows program (MinGW-w64 cross build)
-#   oh-presenter-rs-setup-<version>.exe     Windows installer (Inno Setup run in Wine,
+#   oh-presenter-rs_v<version>.deb          Ubuntu / Debian package
+#   oh-presenter-rs_v<version>.flatpak      flatpak bundle
+#   oh-presenter-rs_v<version>.exe          Windows program (MinGW-w64 cross build)
+#   oh-presenter-rs-setup_v<version>.exe    Windows installer (Inno Setup run in Wine,
 #                                           with ffmpeg.exe / ffplay.exe for videos)
+# (<version> from Cargo.toml, e.g. oh-presenter-rs_v0.3.1.exe)
 #
 # Only builds - never installs the app (installing is done by the other scripts,
 # e.g. packaging/flatpak/build.sh).
@@ -35,12 +36,13 @@ mkdir -p dist
 echo "== .deb"
 cargo deb --version >/dev/null 2>&1 || cargo install cargo-deb
 cargo deb
-cp "$CARGO_TARGET_DIR"/debian/oh-presenter-rs_*.deb dist/
+# cargo deb names it oh-presenter-rs_<version>-1_amd64.deb
+cp "$CARGO_TARGET_DIR/debian/oh-presenter-rs_${VERSION}-1_amd64.deb" "dist/oh-presenter-rs_v${VERSION}.deb"
 
 echo "== Windows .exe"
 cargo build --release --target x86_64-pc-windows-gnu
 EXE="$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/oh-presenter-rs.exe"
-cp "$EXE" dist/
+cp "$EXE" "dist/oh-presenter-rs_v${VERSION}.exe"
 # where packaging/windows/oh-presenter.iss looks for it
 mkdir -p target/x86_64-pc-windows-gnu/release
 cp "$EXE" target/x86_64-pc-windows-gnu/release/
@@ -81,7 +83,7 @@ else
     fi
 
     wine "$ISCC" /Q "$(winepath -w packaging/windows/oh-presenter.iss)" </dev/null
-    cp "target/installer/oh-presenter-rs-setup-$VERSION.exe" dist/
+    cp "target/installer/oh-presenter-rs-setup_v$VERSION.exe" "dist/oh-presenter-rs-setup_v${VERSION}.exe"
 fi
 
 echo "== flatpak"
@@ -113,7 +115,7 @@ else
     RC=$(cat "$WORK/rc")
     [ "$RC" = 0 ] || exit "$RC"
     flatpak build-bundle --runtime-repo="$FLATHUB" \
-        "$WORK/repo" dist/oh-presenter-rs.flatpak cz.oh.Presenter
+        "$WORK/repo" "dist/oh-presenter-rs_v${VERSION}.flatpak" cz.oh.Presenter
 fi
 
 echo "Done:"

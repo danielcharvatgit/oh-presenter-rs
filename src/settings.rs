@@ -81,7 +81,6 @@ pub struct Settings {
     /// Which parts of a bible reference are shown on the slide.
     pub bible_reference: crate::model::ReferenceParts,
     /// Bible slides show their reference (songs and texts: `text_style.show_footer`).
-    /// Settings of older versions have one option for both: [`Settings::from_json`] copies it.
     pub show_bible_reference: bool,
     /// While the program runs, the computer does not go to sleep, blank or lock the screen.
     pub prevent_sleep: bool,
@@ -127,8 +126,8 @@ impl Default for Settings {
 impl Settings {
     pub fn load() -> Self {
         let path = crate::storage::paths().settings_file();
-        let mut s = std::fs::read(&path).ok().and_then(|b| Self::from_json(&b)).unwrap_or_default();
-        // make sure new built-in marks / actions appear after upgrades
+        let mut s: Settings = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // built-in marks and actions missing in the saved settings are added
         for d in SlideMark::defaults() {
             if !s.marks.iter().any(|m| m.code == d.code) {
                 s.marks.push(d);
@@ -138,26 +137,10 @@ impl Settings {
         s
     }
 
-    /// Reads saved settings. Older versions had one "show the reference / song title" option
-    /// (`text_style.show_footer`) for bible and songs: bible slides keep what it said.
-    pub fn from_json(bytes: &[u8]) -> Option<Self> {
-        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-        let old_footer = v.get("show_bible_reference").is_none().then(|| v["text_style"]["show_footer"].as_bool()).flatten();
-        let mut s: Settings = serde_json::from_value(v).ok()?;
-        if let Some(show) = old_footer {
-            s.show_bible_reference = show;
-        }
-        Some(s)
-    }
-
-    /// New actions get their default keys; keys that were defaults of an older version and
-    /// changed since (Freeze F8 → ",", Space no longer the next slide) get the new defaults.
+    /// Actions missing in saved settings get their default keys (keys that are there stay).
     pub fn upgrade_shortcuts(&mut self) {
         for a in crate::shortcuts::Action::ALL {
-            let keys = self.shortcuts.map.entry(*a).or_insert_with(|| a.defaults());
-            if a.old_defaults().as_ref() == Some(keys) {
-                *keys = a.defaults();
-            }
+            self.shortcuts.map.entry(*a).or_insert_with(|| a.defaults());
         }
     }
 

@@ -95,6 +95,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec { name: "move-up", help: "Move up (the selected item)", params: &[] },
     Spec { name: "move-down", help: "Move down (the selected item)", params: &[] },
     Spec { name: "duplicate-item", help: "Duplicate (the selected item)", params: &[] },
+    Spec { name: "edit-item", help: "Edit (the selected item: a song in the Songs tab, a design in the Slide designer)", params: &[] },
     Spec { name: "remove-item", help: "Remove from service (the selected item)", params: &[] },
     // Presenting
     Spec { name: "list-slides", help: "The slides of the selected item", params: &[] },
@@ -103,10 +104,18 @@ pub const COMMANDS: &[Spec] = &[
         help: "Select a slide of the selected item (live mode: it goes live)",
         params: &[p("slide", Kind::Int, true, "its number (from 1)")],
     },
-    Spec { name: "next-slide", help: "Next slide", params: &[] },
-    Spec { name: "prev-slide", help: "Previous slide", params: &[] },
-    Spec { name: "first-slide", help: "First slide", params: &[] },
-    Spec { name: "last-slide", help: "Last slide", params: &[] },
+    Spec {
+        name: "next-slide",
+        help: "Next slide (a song: its next cell in the order the rows are shown, each part once; a bible item: its next verse; it never leaves the item, next-item does)",
+        params: &[],
+    },
+    Spec {
+        name: "prev-slide",
+        help: "Previous slide (a song: its previous cell in the order the rows are shown; a bible item: its previous verse; it never leaves the item, prev-item does)",
+        params: &[],
+    },
+    Spec { name: "first-slide", help: "First slide (a song: its first cell)", params: &[] },
+    Spec { name: "last-slide", help: "Last slide (a song: its last cell)", params: &[] },
     Spec { name: "next-item", help: "Next item", params: &[] },
     Spec { name: "prev-item", help: "Previous item", params: &[] },
     Spec { name: "go-live", help: "Go live (the selected slide)", params: &[] },
@@ -143,11 +152,24 @@ pub const COMMANDS: &[Spec] = &[
     Spec {
         name: "show-tab",
         help: "Show a tab of the program",
-        params: &[p("tab", Kind::OneOf(&["service", "songs", "bible", "designer", "settings"]), true, "the tab")],
+        params: &[
+            p("tab", Kind::OneOf(&["service", "songs", "bible", "designer", "settings"]), true, "the tab"),
+            p(
+                "section",
+                Kind::OneOf(&["general", "text-slides", "alerts", "bible", "marks", "advanced"]),
+                false,
+                "with tab=settings: the section (the buttons on the left; marks = slide marks & keyboard shortcuts, advanced = also network outputs and the clock)",
+            ),
+        ],
     },
     Spec { name: "list-songs", help: "Songs of the library", params: &[p("search", Kind::Text, false, "only titles containing this")] },
     Spec { name: "list-designs", help: "Designs of the library", params: &[] },
     Spec { name: "list-bibles", help: "Bibles (id, name; * = current)", params: &[] },
+    Spec {
+        name: "import-bible",
+        help: "Import a bible (Bible tab › Import): Zefania, OSIS, OpenSong XML or plain text. It is read in the background; list-bibles shows it when it is done",
+        params: &[p("file", Kind::Text, true, "the bible file")],
+    },
     Spec {
         name: "list-bible-books",
         help: "Books of a bible (number, name, chapters)",
@@ -158,9 +180,14 @@ pub const COMMANDS: &[Spec] = &[
     },
     Spec {
         name: "bible",
-        help: "Bible tab: search (a reference like \"John 3:16\" / \"Jan 3,16-18\", or words), show (the found verses live, as Show live) or add (to the service, after the selected item). Word search can be limited to a testament and / or a book",
+        help: "Bible tab: search (a reference like \"John 3:16\" / \"Jan 3,16-18\", or words), show (the found verses live, as Show live), add (to the service, after the selected item) or add-whole (the whole bible to the service: an item that opens at the chapter found / browsed and shows any verse from its lists, as Add whole Bible). Word search can be limited to a testament and / or a book",
         params: &[
-            p("action", Kind::OneOf(&["search", "show", "add"]), true, "search / show / add (to the service)"),
+            p(
+                "action",
+                Kind::OneOf(&["search", "show", "add", "add-whole"]),
+                true,
+                "search / show / add (to the service) / add-whole (the whole bible to the service)",
+            ),
             p("bible", Kind::Text, false, "bible id, name or abbreviation (default: the current one)"),
             p(
                 "testament",
@@ -177,8 +204,15 @@ pub const COMMANDS: &[Spec] = &[
         name: "bible-item",
         help: "The selected bible item of the service (Service tab): translations / languages shown on the output, and any verse of its book shown live. Without parameters: what it shows",
         params: &[
-            p("chapter", Kind::Int, false, "chapter of the passage's book (with verse=: shown live)"),
-            p("verse", Kind::Int, false, "verse to show live (in chapter=, default the chapter shown now)"),
+            p("book", Kind::Text, false, "a book of the bible (name or its first letters) for the lists (as typing in the Book list)"),
+            p("chapter", Kind::Int, false, "chapter (of book=, else of the book shown now); with verse= it is shown"),
+            p(
+                "verse",
+                Kind::Int,
+                false,
+                "verse to show (in chapter=, default the chapter shown now): live mode on — live, off — chosen only (as a click; go-live shows it)",
+            ),
+            p("pin", Kind::Bool, false, "pin / unpin the passage (or the verse chosen outside it) in the bookmarks (key Ctrl+D)"),
             p(
                 "translation",
                 Kind::Text,
@@ -186,7 +220,58 @@ pub const COMMANDS: &[Spec] = &[
                 "show this translation (id, name or abbreviation): replaces the one of its language, or adds its language",
             ),
             p("language", Kind::Text, false, "a language code (en, cs, …) to turn on or off (with show=)"),
+            p(
+                "search",
+                Kind::Text,
+                false,
+                "as the search above the verse shown now: a reference (\"John 3:16\") opens its chapter, words list the verses found (in the shown translations); nothing goes live",
+            ),
             p("show", ON_OFF, false, "with language=: on = shown on the output, off = not"),
+        ],
+    },
+    Spec {
+        name: "song-item",
+        help: "The selected song item of the service (Service tab): its rows (parts) and their texts per column. A song saved in the library (Songs tab) and not open there with unsaved changes can be edited: the library song changes too. Without parameters: the rows",
+        params: &[
+            p(
+                "update",
+                Kind::Bool,
+                false,
+                "first replace the service's copy with the library's song (when it differs, it cannot be edited)",
+            ),
+            p("row", Kind::Int, false, "row (part) number from 1, with column= and text=: its new text"),
+            p("column", Kind::Int, false, "column number from 1 (default 1)"),
+            p(
+                "add",
+                Kind::Text,
+                false,
+                "add a row (part) with this slide mark code: V (verse), C (chorus), B (bridge), … (Add: buttons); its first cell is then being edited",
+            ),
+            p(
+                "mark",
+                Kind::Text,
+                false,
+                "as a mark key (V, C, …): the first slide of that name; again: the next differently numbered one (V1 → V2 → V1)",
+            ),
+            p(
+                "select",
+                Kind::Bool,
+                false,
+                "select the cell row=, column= (as a click on it in the Service tab; in live mode its row goes live)",
+            ),
+            p(
+                "copy",
+                Kind::Bool,
+                false,
+                "copy the selected cell's text (or row=, column=) to the clipboard (key Ctrl+Shift+C); answers the text",
+            ),
+            p("edit", Kind::Bool, false, "start editing the selected cell in the Service tab (key Ctrl+E), when the song can be edited"),
+            p(
+                "text",
+                Kind::Text,
+                false,
+                "with row=: the new text of that row's column (the rest of the line; a line with only --- starts a new slide)",
+            ),
         ],
     },
     // State and settings

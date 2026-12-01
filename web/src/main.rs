@@ -20,17 +20,21 @@ mod model;
 mod song_formats;
 
 mod app;
+mod bible_item;
 mod commands;
 mod i18n;
 mod js;
 mod output;
 mod render;
 mod service_file;
+mod settings_ui;
 mod shortcuts;
 mod storage;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_parity;
 mod ui;
 
 #[cfg(target_arch = "wasm32")]
