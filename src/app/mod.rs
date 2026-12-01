@@ -6,12 +6,16 @@ mod bible_index;
 pub(crate) mod bible_item;
 mod bible_tab;
 mod designer_tab;
+mod dialogs;
+mod file_ops;
 pub(crate) mod files;
 pub(crate) mod keynav;
 mod legacy;
+mod output_window;
 mod remote_cmd;
 mod service_tab;
 mod settings_tab;
+pub use settings_tab::SettingsSection;
 mod songs_tab;
 mod startup;
 mod video_ctl;
@@ -23,10 +27,10 @@ use crate::model::*;
 use crate::net::Server;
 use crate::render::{self, TextureCache};
 use crate::settings::Settings;
-use crate::shortcuts::{self, Action, KeyBinding};
+use crate::shortcuts::{self, Action};
 use crate::storage::{self, Library};
 use eframe::egui::{self, Key, ViewportCommand, ViewportId};
-use keynav::FollowFocus;
+use keynav::{FollowFocus, Following, MarkKeys, mark_target};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
@@ -176,8 +180,6 @@ pub struct BibleUi {
     pub index_choice: Option<String>,
     /// Word search is off for this language: offer to turn it on.
     pub offer_index: Option<String>,
-    /// Missing languages of older bibles were guessed already.
-    pub languages_filled: bool,
     /// The word query is also a book name: offer to open that book.
     pub book_hint: Option<usize>,
     /// Word search only in this testament / book.
@@ -206,6 +208,8 @@ pub struct SongEditor {
     pub search: String,
     /// Name typed for a new text column.
     pub new_column: String,
+    /// A part just added: its text field gets the keyboard focus on the next frame.
+    pub focus_part: Option<usize>,
 }
 
 /// Putting the output window full screen on its screen (or a windowed one onto it), step by
@@ -325,12 +329,28 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub status: Option<(String, Instant)>,
     pub capture: Option<settings_tab::Capture>,
+    /// Songs edited in the Service tab whose file was backed up already (once per run).
+    pub service_song_backed_up: std::collections::HashSet<String>,
+    /// The section the Settings tab shows.
+    pub settings_section: settings_tab::SettingsSection,
     pub focus_search: bool,
     pub scroll_pending: bool,
     pub quit_confirmed: bool,
     pub new_mark: (String, String),
     /// A system file dialog that is open right now (runs on its own thread).
     pub file_dialog: Option<files::Pending>,
+    /// Files chosen in a file dialog, handled in the next frame (see [`files::Job`]).
+    pub file_job: Option<files::Job>,
+    /// A bible being imported in the background.
+    pub bible_import: Option<file_ops::BibleImport>,
+    /// The selected cell (row, column) of the song item in the Service tab's middle column,
+    /// of the item with id `service_cell_item`.
+    pub service_cell: Option<(usize, usize)>,
+    pub service_cell_item: Option<String>,
+    /// The selected cell takes typing (after the edit key, while the song can be edited).
+    pub service_cell_editing: bool,
+    /// The cell to edit gets the keyboard in the next frame.
+    pub service_cell_focus: bool,
     /// When the live video's state (`VideoScene::position`) was set.
     pub video_since: Instant,
     /// The live video's sound (ffplay) and the playback token it belongs to.
@@ -360,6 +380,14 @@ pub struct App {
     service_cols: service_tab::Columns,
     /// Ids of the rows of the service item list (last frame): Space there is the video key.
     service_row_ids: Vec<egui::Id>,
+    /// The item number typed after the GoToItem key (J), and when the last key came.
+    pub goto_item: Option<(String, Instant)>,
+    /// A row of the service item list that gets the keyboard focus on the next frame.
+    pub focus_item_row: Option<usize>,
+    /// The item whose context menu the ItemMenu key (Shift+F10, Menu) opens on the next frame.
+    pub item_menu: Option<usize>,
+    /// The context menu just opened with the keyboard: its first entry takes the focus.
+    item_menu_focus: bool,
     /// The name typed in the rename dialog (F2).
     pub rename_text: String,
     /// `--cli`: no program window, the root window is the output (see [`crate::cli`]).
@@ -421,6 +449,16 @@ impl App {
         app
     }
 
+    /// The look of the whole program: dark or light, and scroll bars that are always shown
+    /// (narrow ones; egui's default hides them until the pointer is over the area).
+    /// The program's own choice wins over the system's theme (which egui would otherwise
+    /// follow, switching to its default style, with hiding scroll bars, on a light desktop).
+    pub fn apply_style(ctx: &egui::Context, settings: &Settings) {
+        ctx.set_theme(if settings.dark_mode { egui::Theme::Dark } else { egui::Theme::Light });
+        ctx.set_visuals(if settings.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() });
+        ctx.all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::thin());
+    }
+
     /// The app with everything loaded right away (tests).
     #[cfg(test)]
     pub fn with_settings(ctx: &egui::Context, settings: Settings) -> Self {
@@ -433,7 +471,7 @@ impl App {
         render::install_fonts(ctx, None);
         // Ctrl+Q goes through our own (customisable) Quit action, which asks first
         ctx.options_mut(|o| o.quit_shortcuts.clear());
-        ctx.set_visuals(if settings.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() });
+        Self::apply_style(ctx, &settings);
         let server = settings.network_enabled.then(|| Server::start(settings.network_port));
         let bible = BibleUi {
             bibles: loaded.bibles,
@@ -451,7 +489,6 @@ impl App {
             index_again: false,
             index_choice: None,
             offer_index: None,
-            languages_filled: false,
             book_hint: None,
             filter: Default::default(),
             word_search: false,
@@ -479,6 +516,7 @@ impl App {
                 dirty: false,
                 search: String::new(),
                 new_column: String::new(),
+                focus_part: None,
             },
             designer: DesignerState {
                 committed: design.doc.clone(),
@@ -502,11 +540,19 @@ impl App {
             dialog: None,
             status: None,
             capture: None,
+            service_song_backed_up: Default::default(),
+            settings_section: Default::default(),
             focus_search: false,
             scroll_pending: false,
             quit_confirmed: false,
             new_mark: (String::new(), String::new()),
             file_dialog: None,
+            file_job: None,
+            bible_import: None,
+            service_cell: None,
+            service_cell_item: None,
+            service_cell_editing: false,
+            service_cell_focus: false,
             video_since: Instant::now(),
             video_audio: None,
             video_import: None,
@@ -521,6 +567,10 @@ impl App {
             output_was_open: false,
             service_cols: Default::default(),
             service_row_ids: Vec::new(),
+            goto_item: None,
+            focus_item_row: None,
+            item_menu: None,
+            item_menu_focus: false,
             rename_text: String::new(),
             cli: false,
             remote_rx,
@@ -591,6 +641,10 @@ impl App {
 
     pub fn blank_song() -> Song {
         let mut s = Song::new();
+        s.columns = vec![
+            crate::model::SongColumn { name: "Čeština".into(), show: true },
+            crate::model::SongColumn { name: "English".into(), show: true },
+        ];
         s.parts.push(SongPart { tag: "V".into(), number: 1, text: String::new(), translations: Vec::new() });
         s
     }
@@ -760,6 +814,8 @@ impl App {
         }
         self.live = scene;
         self.live_pos = pos;
+        // live mode: the selected cell of a song item follows the projection
+        self.sync_cell_to_live();
         // a bible verse outside its passage is no longer live (bible_item_show_verse marks
         // it again right after this)
         self.bible_nav.outside = None;
@@ -817,6 +873,7 @@ impl App {
     pub fn select(&mut self, item: ItemRef, slide: usize) {
         // the bible controls follow the selected slide again
         self.bible_nav.outside = None;
+        self.bible_nav.chosen = None;
         self.bible_nav.book = None;
         self.bible_nav.chapter = None;
         self.sel_item = Some(item);
@@ -828,6 +885,10 @@ impl App {
     }
 
     pub fn go_live(&mut self) {
+        // a verse chosen outside a bible item's passage (live mode off)
+        if self.bible_go_live_chosen() {
+            return;
+        }
         let Some(item) = self.sel_item else { return };
         let slides = self.slides_of(item);
         if let Some(s) = slides.get(self.sel_slide) {
@@ -865,9 +926,22 @@ impl App {
         if self.sel_item.is_none() {
             return self.select(item, 0);
         }
+        // a song: from cell to cell one by one, in the order its rows are shown
+        if let Some(song) = self.song_of(item) {
+            if let Some(i) = song.cell_step(self.sel_slide, forward) {
+                self.select(item, i);
+            }
+            return;
+        }
+        // the slide keys move between the cells of a song and the verses of a bible item
+        // only; Ctrl+↑ ↓ (NextItem / PrevItem) go to another item
+        let stays = self.item(item).is_some_and(|it| matches!(it.kind, ItemKind::Song(_) | ItemKind::Bible(_)));
         if forward {
             if self.sel_slide + 1 < n {
                 return self.select(item, self.sel_slide + 1);
+            }
+            if stays {
+                return;
             }
             if let ItemRef::Service(i) = item
                 && i + 1 < self.service_len()
@@ -877,6 +951,9 @@ impl App {
         } else {
             if self.sel_slide > 0 {
                 return self.select(item, self.sel_slide - 1);
+            }
+            if stays {
+                return;
             }
             if let ItemRef::Service(i) = item
                 && i > 0
@@ -900,576 +977,14 @@ impl App {
         }
     }
 
-    /// Jumps to the next slide marked `tag` (and `number`, if given) in the current item.
+    /// Jumps to a slide marked `tag` (and `number`, if given) in the current item, see
+    /// [`mark_target`].
     pub fn jump_to_mark(&mut self, tag: &str, number: Option<u32>) {
         let Some(item) = self.sel_item else { return };
         let slides = self.slides_of(item);
-        let matches = |s: &Slide| s.tag.as_deref() == Some(tag) && number.map(|n| s.number.max(1) == n).unwrap_or(true);
-        let start = self.sel_slide + 1;
-        let found = (start..slides.len()).chain(0..start.min(slides.len())).find(|i| matches(&slides[*i]));
-        match found {
+        match mark_target(&slides, self.sel_slide, tag, number) {
             Some(i) => self.select(item, i),
             None => self.notify(tf("service.no_mark", &[("mark", &self.settings.mark_name(tag))])),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Service file handling
-
-    pub fn new_service(&mut self) {
-        self.service = Service::default();
-        self.service_path = None;
-        self.service_mtime = None;
-        self.service_dirty = false;
-        self.sel_item = None;
-        self.sel_slide = 0;
-    }
-
-    pub fn request(&mut self, then: Then) {
-        let needs = match &then {
-            Then::NewService | Then::OpenService(_) => self.service_dirty.then(|| Dialog::UnsavedService { then: then.clone() }),
-            Then::NewSong | Then::EditSong(_) => self.songs.dirty.then(|| Dialog::UnsavedSong { then: then.clone() }),
-            Then::NewDesign | Then::EditDesign(_) => self.designer.dirty.then(|| Dialog::UnsavedDesign { then: then.clone() }),
-            Then::Quit if self.quit_confirmed => None,
-            Then::Quit if self.has_unsaved() => Some(Dialog::UnsavedOnQuit),
-            Then::Quit => Some(Dialog::ConfirmQuit),
-        };
-        match needs {
-            Some(d) => self.dialog = Some(d),
-            None => self.run(then),
-        }
-    }
-
-    pub fn has_unsaved(&self) -> bool {
-        self.service_dirty || self.songs.dirty || self.designer.dirty
-    }
-
-    pub fn run(&mut self, then: Then) {
-        match then {
-            Then::NewService => self.new_service(),
-            Then::OpenService(Some(p)) => self.open_service(p),
-            Then::OpenService(None) => self.open_file_dialog(
-                files::Spec::new(files::Mode::PickFile, t("service.open"))
-                    .filter(t("file.service_filter"), &[formats::SERVICE_EXT, "osz", "oszl", "ohpres"]),
-                files::Purpose::OpenService,
-            ),
-            Then::Quit => {
-                self.quit_confirmed = true;
-            }
-            Then::NewSong => {
-                self.songs.song = Self::blank_song();
-                self.songs.in_library = false;
-                self.songs.dirty = false;
-            }
-            Then::EditSong(song) => {
-                self.songs.in_library = self.lib.song(&song.id).is_some();
-                self.songs.song = song;
-                self.songs.dirty = false;
-                self.tab = Tab::Songs;
-            }
-            Then::NewDesign => {
-                let d = Design { id: make_id(), name: t("designer.untitled"), doc: CanvasDoc::default() };
-                self.designer_load(d, false);
-            }
-            Then::EditDesign(d) => {
-                let in_lib = self.lib.design(&d.id).is_some();
-                self.designer_load(d, in_lib);
-                self.tab = Tab::Designer;
-            }
-        }
-    }
-
-    fn designer_load(&mut self, d: Design, in_library: bool) {
-        let ds = &mut self.designer;
-        ds.committed = d.doc.clone();
-        ds.design = d;
-        ds.in_library = in_library;
-        ds.dirty = false;
-        ds.selected.clear();
-        ds.undo.clear();
-        ds.redo.clear();
-    }
-
-    pub fn open_service(&mut self, path: PathBuf) {
-        match formats::load_service(&path) {
-            Ok(service) => {
-                let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                self.new_service();
-                self.service = service;
-                if ext == formats::SERVICE_EXT {
-                    self.service_path = Some(path.clone());
-                    self.service_mtime = storage::mtime(&path);
-                    self.settings.add_recent(&path.to_string_lossy());
-                    self.save_settings();
-                } else {
-                    // imported from another format: saving must go to a new .ohsvc file,
-                    // never back over the original
-                    self.service_dirty = true;
-                }
-                self.notify(tf("service.opened", &[("file", &path.to_string_lossy()), ("n", &self.service.items.len().to_string())]));
-                if !self.service.items.is_empty() {
-                    self.sel_item = Some(ItemRef::Service(0));
-                    self.sel_slide = 0;
-                }
-            }
-            Err(e) => self.error(tf("error.open", &[("file", &path.to_string_lossy()), ("err", &e)])),
-        }
-    }
-
-    /// "Save service": writes back to the service's own file, unless that file was
-    /// changed by someone else in the meantime, then asks.
-    pub fn save_service(&mut self) {
-        self.save_service_then(None);
-    }
-
-    /// Saves the service, then (once it really is saved) does `then`. A new
-    /// service first asks for a file name, so `then` may run a few frames later.
-    pub fn save_service_then(&mut self, then: Option<Then>) {
-        match self.service_path.clone() {
-            None => self.save_service_as_then(then),
-            Some(path) => {
-                if path.exists() && storage::mtime(&path) != self.service_mtime {
-                    self.dialog = Some(Dialog::ChangedOnDisk { path });
-                } else {
-                    self.write(WriteKind::Service, path);
-                    self.after_service_saved(then);
-                }
-            }
-        }
-    }
-
-    fn after_service_saved(&mut self, then: Option<Then>) {
-        if let Some(th) = then
-            && !self.service_dirty
-            && self.dialog.is_none()
-        {
-            self.run(th);
-        }
-    }
-
-    pub fn save_service_as(&mut self) {
-        self.save_service_as_then(None);
-    }
-
-    fn save_service_as_then(&mut self, then: Option<Then>) {
-        let name = self
-            .service_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("{}.{}", t("service.default_name"), formats::SERVICE_EXT));
-        self.open_file_dialog(
-            files::Spec::new(files::Mode::SaveFile, t("service.save_as"))
-                .filter(t("file.service_filter"), &[formats::SERVICE_EXT])
-                .file_name(name),
-            files::Purpose::SaveServiceAs { then },
-        );
-    }
-
-    /// Opens a system file dialog without blocking the UI; the answer is
-    /// handled in [`Self::poll_file_dialog`]. Only one dialog at a time.
-    pub fn open_file_dialog(&mut self, spec: files::Spec, purpose: files::Purpose) {
-        if self.file_dialog.is_none() {
-            self.file_dialog = Some(files::Pending::open(spec, purpose));
-        }
-    }
-
-    /// Called every frame: finishes the job of a file dialog that was closed.
-    fn poll_file_dialog(&mut self, ctx: &egui::Context) {
-        let Some(pending) = &self.file_dialog else { return };
-        let Some(chosen) = pending.poll() else {
-            // keep polling while the dialog is open
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            return;
-        };
-        let purpose = self.file_dialog.take().unwrap().purpose;
-        if chosen.is_empty() {
-            return; // cancelled
-        }
-        let first = chosen[0].clone();
-        match purpose {
-            files::Purpose::OpenService => self.open_service(first),
-            files::Purpose::SaveServiceAs { then } => {
-                self.write_new(WriteKind::Service, storage::with_extension(first, formats::SERVICE_EXT));
-                self.after_service_saved(then);
-            }
-            files::Purpose::Export { kind, ext } => self.write_new(kind, storage::with_extension(first, &ext)),
-            files::Purpose::ExportAllSongs => self.write(WriteKind::AllSongsOpenLyrics, first),
-            files::Purpose::ImportSongs => self.import_song_files(chosen),
-            files::Purpose::ImportDesigns => self.import_design_files(chosen),
-            files::Purpose::ImportImages => self.import_image_files(chosen),
-            files::Purpose::ImportVideos => self.import_video_files(chosen),
-            files::Purpose::ImportBackup => self.import_backup_file(first),
-            files::Purpose::ImportBible => self.import_bible_files(chosen),
-            files::Purpose::ImportLegacy => self.import_legacy_files(chosen),
-            files::Purpose::Background(target) => self.background_file_chosen(target, &first),
-            files::Purpose::DesignerAddImage => {
-                if let Some(media) = self.store_image(&first) {
-                    self.designer_add(ObjectKind::Image { media, opacity: 1.0 });
-                }
-            }
-            files::Purpose::DesignerReplaceImage(id) => {
-                if let Some(m) = self.store_image(&first)
-                    && let Some(ObjectKind::Image { media, .. }) =
-                        self.designer.design.doc.objects.iter_mut().find(|o| o.id == id).map(|o| &mut o.kind)
-                {
-                    *media = m;
-                }
-            }
-        }
-    }
-
-    /// A small modal while a system file dialog is open, so nothing is changed
-    /// underneath it (the output window keeps running).
-    fn show_file_dialog_wait(&mut self, ctx: &egui::Context) {
-        if self.file_dialog.is_none() {
-            return;
-        }
-        egui::Modal::new(egui::Id::unique("file_dialog_wait")).show(ctx, |ui| {
-            ui.set_max_width(420.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(t("file.dialog_open"));
-            });
-        });
-    }
-
-    /// Writes to a newly chosen path: asks before replacing an existing file.
-    pub fn write_new(&mut self, kind: WriteKind, path: PathBuf) {
-        let is_own_service = matches!(kind, WriteKind::Service) && self.service_path.as_ref() == Some(&path);
-        if path.exists() && !is_own_service {
-            self.dialog = Some(Dialog::FileExists { path, kind });
-        } else {
-            self.write(kind, path);
-        }
-    }
-
-    /// Picks a file to export to, then writes it (with overwrite protection).
-    pub fn export_to(&mut self, kind: WriteKind, default_name: &str, filter: &str, ext: &str) {
-        self.open_file_dialog(
-            files::Spec::new(files::Mode::SaveFile, t("menu.export")).filter(filter, &[ext]).file_name(default_name),
-            files::Purpose::Export { kind, ext: ext.to_string() },
-        );
-    }
-
-    pub fn write(&mut self, kind: WriteKind, path: PathBuf) {
-        let file = path.to_string_lossy().to_string();
-        let result: Result<String, String> = match &kind {
-            WriteKind::Service => formats::save_service(&path, &self.service).map(|_| {
-                self.service_path = Some(path.clone());
-                self.service_mtime = storage::mtime(&path);
-                self.service_dirty = false;
-                self.settings.add_recent(&file);
-                let _ = self.settings.save();
-                tf("service.saved", &[("file", &file)])
-            }),
-            WriteKind::ServiceOsz => formats::export_osz(&path, &self.service).map(|skipped| {
-                if skipped.is_empty() {
-                    tf("export.done", &[("file", &file)])
-                } else {
-                    tf("export.osz_skipped", &[("file", &file), ("items", &skipped.join(", "))])
-                }
-            }),
-            WriteKind::SongOpenLyrics(song) => storage::write_atomic(&path, formats::song_to_openlyrics(song).as_bytes(), true)
-                .map(|_| tf("export.done", &[("file", &file)]))
-                .map_err(|e| e.to_string()),
-            WriteKind::AllSongsOpenLyrics => self.export_all_songs(&path),
-            WriteKind::Design(d) => formats::export_design(&path, d).map(|_| tf("export.done", &[("file", &file)])),
-            WriteKind::Backup => formats::export_backup(&path).map(|n| tf("export.backup_done", &[("file", &file), ("n", &n.to_string())])),
-            WriteKind::LangTemplate => storage::write_atomic(&path, crate::i18n::BUILTIN_EN.as_bytes(), true)
-                .map(|_| tf("export.done", &[("file", &file)]))
-                .map_err(|e| e.to_string()),
-            WriteKind::BibleTxt(id) => match Bible::load(id) {
-                Some(b) => storage::write_atomic(&path, b.to_txt().as_bytes(), true)
-                    .map(|_| tf("export.done", &[("file", &file)]))
-                    .map_err(|e| e.to_string()),
-                None => Err(t("bible.none")),
-            },
-        };
-        match result {
-            Ok(msg) => self.notify(msg),
-            Err(e) => self.error(tf("error.save", &[("file", &file), ("err", &e)])),
-        }
-    }
-
-    /// Exports every song into a folder (chosen as `dir`), one OpenLyrics file each.
-    /// Existing files are never replaced: clashing names get a number.
-    fn export_all_songs(&mut self, dir: &std::path::Path) -> Result<String, String> {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        for song in &self.lib.songs {
-            let path = storage::unique_path(&dir.join(format!("{}.xml", storage::safe_file_name(&song.title))));
-            storage::write_atomic(&path, formats::song_to_openlyrics(song).as_bytes(), false).map_err(|e| e.to_string())?;
-        }
-        Ok(tf("export.songs_done", &[("n", &self.lib.songs.len().to_string()), ("file", &dir.to_string_lossy())]))
-    }
-
-    // -----------------------------------------------------------------------
-    // Songs / designs in the library
-
-    pub fn save_song(&mut self, as_new: bool, confirmed: bool) {
-        let mut song = self.songs.song.clone();
-        song.title = song.title.trim().to_string();
-        if song.title.is_empty() {
-            return self.error(t("songs.need_title"));
-        }
-        if as_new {
-            song.id = make_id();
-            if self.lib.title_clash(&song) || self.lib.songs.iter().any(|s| s.title == song.title) {
-                song.title = self.unique_song_title(&song.title);
-            }
-        } else if !confirmed && self.lib.title_clash(&song) {
-            self.dialog = Some(Dialog::SongTitleClash { as_new });
-            return;
-        }
-        match self.lib.save_song(&song) {
-            Ok(()) => {
-                // refresh copies of this song in the service
-                let mut updated = 0;
-                for item in &mut self.service.items {
-                    if let ItemKind::Song(s) = &mut item.kind
-                        && s.id == song.id
-                        && *s != song
-                    {
-                        *s = song.clone();
-                        updated += 1;
-                    }
-                }
-                if updated > 0 {
-                    self.service_dirty = true;
-                }
-                self.notify(if updated > 0 {
-                    tf("songs.saved_and_updated", &[("title", &song.title), ("n", &updated.to_string())])
-                } else {
-                    tf("songs.saved", &[("title", &song.title)])
-                });
-                self.songs.song = song;
-                self.songs.in_library = true;
-                self.songs.dirty = false;
-            }
-            Err(e) => self.error(tf("error.save", &[("file", &song.title), ("err", &e.to_string())])),
-        }
-    }
-
-    fn unique_song_title(&self, title: &str) -> String {
-        (2..).map(|n| format!("{title} ({n})")).find(|t| !self.lib.songs.iter().any(|s| &s.title == t)).unwrap()
-    }
-
-    pub fn save_design(&mut self, as_new: bool, confirmed: bool) {
-        let mut d = self.designer.design.clone();
-        d.name = d.name.trim().to_string();
-        if d.name.is_empty() {
-            return self.error(t("designer.need_name"));
-        }
-        if as_new {
-            d.id = make_id();
-            if self.lib.designs.iter().any(|x| x.name == d.name) {
-                d.name = (2..).map(|n| format!("{} ({n})", d.name)).find(|t| !self.lib.designs.iter().any(|x| &x.name == t)).unwrap();
-            }
-        } else if !confirmed && self.lib.design_name_clash(&d) {
-            self.dialog = Some(Dialog::DesignNameClash { as_new });
-            return;
-        }
-        match self.lib.save_design(&d) {
-            Ok(()) => {
-                self.notify(tf("designer.saved", &[("name", &d.name)]));
-                self.designer.design = d;
-                self.designer.in_library = true;
-                self.designer.dirty = false;
-            }
-            Err(e) => self.error(tf("error.save", &[("file", &d.name), ("err", &e.to_string())])),
-        }
-    }
-
-    pub fn add_to_service(&mut self, kind: ItemKind) {
-        let pos = match self.sel_item {
-            Some(ItemRef::Service(i)) => i + 1,
-            _ => self.service.items.len(),
-        };
-        let title = ServiceItem::new(kind.clone()).title();
-        self.service.items.insert(pos, ServiceItem::new(kind));
-        self.service_dirty = true;
-        // keep the live position pointing at the same item
-        if let Some((ItemRef::Service(i), s)) = self.live_pos
-            && i >= pos
-        {
-            self.live_pos = Some((ItemRef::Service(i + 1), s));
-        }
-        self.notify(tf("service.added", &[("title", &title)]));
-    }
-
-    /// "Add to service" of the open tab (its button, [`Action::AddToService`], the
-    /// `add-to-service` command): Songs the open song, Bible the selected verses (all found
-    /// when none is selected), Slide designer the open design, Service the quick passage.
-    /// Returns the added item's title.
-    pub fn add_selected_to_service(&mut self) -> Result<String, String> {
-        let kind = match self.tab {
-            Tab::Songs => ItemKind::Song(self.songs.song.clone()),
-            Tab::Designer => ItemKind::Design(self.designer.design.clone()),
-            Tab::Bible => ItemKind::Bible(self.bible_selected_passage().ok_or("nothing found to add (search the bible first)")?),
-            Tab::Service => return self.add_quick_to_service().ok_or_else(|| "no quick passage to add (Bible tab › Show live)".into()),
-            Tab::Settings => return Err("nothing to add in the Settings tab".into()),
-        };
-        let title = ServiceItem::new(kind.clone()).title();
-        self.add_to_service(kind);
-        Ok(title)
-    }
-
-    /// Adds the quick passage (shown live from the Bible tab) to the service; it is no
-    /// longer a quick passage then. Returns its title.
-    pub fn add_quick_to_service(&mut self) -> Option<String> {
-        let q = self.quick.take()?;
-        let title = q.title();
-        self.add_to_service(q.kind);
-        if self.sel_item == Some(ItemRef::Quick) {
-            self.sel_item = None;
-        }
-        Some(title)
-    }
-
-    // -----------------------------------------------------------------------
-    // Imports
-
-    pub fn import_songs(&mut self) {
-        self.open_file_dialog(
-            files::Spec::new(files::Mode::PickFiles, t("import.songs"))
-                .filter(t("file.song_filter"), &["xml", "cho", "chordpro", "chopro", "pro", "txt", "ohdata", "sqlite"]),
-            files::Purpose::ImportSongs,
-        );
-    }
-
-    fn import_song_files(&mut self, files: Vec<PathBuf>) {
-        let (mut added, mut same, mut errors) = (0, 0, Vec::new());
-        for f in files {
-            match formats::import_song_file(&f) {
-                Ok(songs) => {
-                    for s in songs {
-                        match self.lib.import_song(s) {
-                            Ok(true) => added += 1,
-                            Ok(false) => same += 1,
-                            Err(e) => errors.push(e.to_string()),
-                        }
-                    }
-                }
-                Err(e) => errors.push(format!("{}: {e}", f.display())),
-            }
-        }
-        let msg = tf("import.songs_done", &[("n", &added.to_string()), ("same", &same.to_string())]);
-        if errors.is_empty() {
-            self.notify(msg);
-        } else {
-            self.error(format!("{msg}\n\n{}", errors.join("\n")));
-        }
-    }
-
-    pub fn import_designs(&mut self) {
-        self.open_file_dialog(
-            files::Spec::new(files::Mode::PickFiles, t("import.designs"))
-                .filter(t("file.design_filter"), &[formats::DESIGN_EXT, "ohcanvas"]),
-            files::Purpose::ImportDesigns,
-        );
-    }
-
-    fn import_design_files(&mut self, files: Vec<PathBuf>) {
-        let mut errors = Vec::new();
-        let mut n = 0;
-        for f in files {
-            match formats::import_design_file(&f).and_then(|d| self.lib.import_design(d).map_err(|e| e.to_string())) {
-                Ok(true) => n += 1,
-                Ok(false) => {}
-                Err(e) => errors.push(format!("{}: {e}", f.display())),
-            }
-        }
-        let msg = tf("import.designs_done", &[("n", &n.to_string())]);
-        if errors.is_empty() { self.notify(msg) } else { self.error(format!("{msg}\n\n{}", errors.join("\n"))) }
-    }
-
-    pub fn import_image_slides(&mut self) {
-        self.open_file_dialog(
-            files::Spec::new(files::Mode::PickFiles, t("import.images")).filter(t("file.image_filter"), IMAGE_EXTS),
-            files::Purpose::ImportImages,
-        );
-    }
-
-    fn import_image_files(&mut self, files: Vec<PathBuf>) {
-        for f in files {
-            match formats::read_image_file(&f)
-                .and_then(|(b, ext)| storage::store_media_bytes(&b, &ext).map(|m| (m, b)).map_err(|e| e.to_string()))
-            {
-                Ok((media, bytes)) => {
-                    let name = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    self.add_to_service(ItemKind::Design(formats::full_screen_image(&name, media, &bytes)));
-                }
-                Err(e) => self.error(tf("error.open", &[("file", &f.to_string_lossy()), ("err", &e)])),
-            }
-        }
-    }
-
-    pub fn import_backup(&mut self) {
-        self.open_file_dialog(
-            files::Spec::new(files::Mode::PickFile, t("import.backup")).filter(t("file.backup_filter"), &[formats::BACKUP_EXT]),
-            files::Purpose::ImportBackup,
-        );
-    }
-
-    fn import_backup_file(&mut self, f: PathBuf) {
-        match formats::import_backup(&f, &mut self.lib) {
-            Ok(r) => {
-                self.bible.bibles = crate::bible::list_bibles();
-                self.bible.bookmarks = Bookmarks::load();
-                self.notify(tf(
-                    "import.backup_done",
-                    &[
-                        ("songs", &r.songs.to_string()),
-                        ("designs", &r.designs.to_string()),
-                        ("bibles", &r.bibles.to_string()),
-                        ("skipped", &r.skipped.to_string()),
-                    ],
-                ));
-            }
-            Err(e) => self.error(tf("error.open", &[("file", &f.to_string_lossy()), ("err", &e)])),
-        }
-    }
-
-    pub fn import_bible(&mut self) {
-        self.open_file_dialog(
-            files::Spec::new(files::Mode::PickFiles, t("import.bible"))
-                .filter(t("file.bible_filter"), &["xml", "osis", "zef", "sqlite", "txt"]),
-            files::Purpose::ImportBible,
-        );
-    }
-
-    /// Exports the current bible as plain text (it can be imported again).
-    pub fn export_bible_txt(&mut self) {
-        let Some(b) = &self.bible.current else {
-            return self.notify(t("bible.no_bible"));
-        };
-        let name = format!("{}.txt", storage::safe_file_name(&b.meta.name));
-        self.export_to(WriteKind::BibleTxt(b.meta.id.clone()), &name, &t("file.text_filter"), "txt");
-    }
-
-    fn import_bible_files(&mut self, files: Vec<PathBuf>) {
-        for f in files {
-            match crate::bible::import_file(&f) {
-                Ok(bible) if bible.verse_count() == 0 => self.error(tf("bible.import_empty", &[("file", &f.to_string_lossy())])),
-                Ok(bible) => {
-                    if let Err(e) = bible.save() {
-                        self.error(e.to_string());
-                        continue;
-                    }
-                    self.notify(tf("bible.imported", &[("name", &bible.meta.name), ("n", &bible.verse_count().to_string())]));
-                    self.settings.bible = Some(bible.meta.id.clone());
-                    self.bible.current = Some(bible);
-                    self.bible.bibles = crate::bible::list_bibles();
-                    // a bible imported again under its id: its new text
-                    self.bible_cache.clear();
-                    self.bible.index = None;
-                    self.bible.offer_index = None;
-                    self.save_settings();
-                    // a bible in a language with word search gets its index right away
-                    self.build_missing_indexes(false);
-                }
-                Err(e) => self.error(tf("error.open", &[("file", &f.to_string_lossy()), ("err", &e)])),
-            }
         }
     }
 
@@ -1495,24 +1010,37 @@ impl App {
                 Action::PrevSlide => self.step_slide(false),
                 Action::FirstSlide => {
                     if let Some(i) = self.sel_item {
-                        self.select(i, 0)
+                        // a song: its first cell
+                        let first = self.song_of(i).and_then(|s| s.cell_walk().first().copied()).unwrap_or(0);
+                        self.select(i, first)
                     }
                 }
                 Action::LastSlide => {
                     if let Some(i) = self.sel_item {
+                        // a song: its last cell (not the chorus sung again at its end)
                         let n = self.slides_of(i).len();
-                        self.select(i, n.saturating_sub(1))
+                        let last = self.song_of(i).and_then(|s| s.cell_walk().last().copied()).unwrap_or(n.saturating_sub(1));
+                        self.select(i, last)
                     }
                 }
                 Action::NextItem => self.step_item(true),
                 Action::PrevItem => self.step_item(false),
+                Action::GoToItem => self.goto_item = Some((String::new(), Instant::now())),
                 Action::GoLive => self.go_live(),
                 Action::ToggleLive => self.set_live_mode(!self.settings.live_follows_selection),
                 Action::Blank => self.toggle_blank(),
                 Action::Freeze => self.toggle_freeze(),
                 Action::RenameItem => self.open_rename_dialog(),
+                Action::ItemMenu => self.open_item_menu(ctx),
+                Action::EditCell => self.toggle_cell_edit(),
+                Action::CopyCell => self.copy_cell(ctx),
                 Action::AddToService => {
                     if let Err(e) = self.add_selected_to_service() {
+                        self.notify(e);
+                    }
+                }
+                Action::AddWholeBible => {
+                    if let Err(e) = self.add_whole_bible() {
                         self.notify(e);
                     }
                 }
@@ -1546,7 +1074,14 @@ impl App {
                     }
                 }
                 Action::Find => {
-                    if self.tab == Tab::Service || self.tab == Tab::Settings {
+                    // a bible item in the Service tab has its own search (above the verse
+                    // shown now); elsewhere in the Service and Settings tabs: the songs
+                    // (only where its controls are shown: its bible is installed)
+                    let bible_item = self.sel_item.and_then(|r| self.item(r)).is_some_and(|it| match &it.kind {
+                        ItemKind::Bible(p) => self.passage_bible_id(p).is_some(),
+                        _ => false,
+                    });
+                    if (self.tab == Tab::Service && !bible_item) || self.tab == Tab::Settings {
                         self.tab = Tab::Songs;
                     }
                     self.focus_search = true;
@@ -1556,7 +1091,12 @@ impl App {
                 Action::TabDesigner => self.tab = Tab::Designer,
                 Action::TabBible => self.tab = Tab::Bible,
                 Action::TabSettings => self.tab = Tab::Settings,
-                Action::PinPassage => self.pin_current_passage(),
+                Action::PinPassage => match self.selected_bible_item().filter(|_| self.tab == Tab::Service) {
+                    Some(r) => {
+                        self.pin_bible_item(r);
+                    }
+                    None => self.pin_current_passage(),
+                },
                 Action::Undo => self.designer_undo(),
                 Action::Redo => self.designer_redo(),
                 Action::Quit => self.request(Then::Quit),
@@ -1571,9 +1111,13 @@ impl App {
 
     fn action_enabled(&self, a: Action) -> bool {
         match a {
-            Action::PinPassage => self.tab == Tab::Bible,
+            // the Service tab: the passage of a selected bible item
+            Action::PinPassage => self.tab == Tab::Bible || (self.tab == Tab::Service && self.selected_bible_item().is_some()),
+            Action::GoToItem | Action::ItemMenu => self.tab == Tab::Service && !self.service.items.is_empty(),
             Action::Undo | Action::Redo => self.tab == Tab::Designer,
             Action::RenameItem => self.tab == Tab::Service && matches!(self.sel_item, Some(ItemRef::Service(_))),
+            Action::EditCell | Action::CopyCell => self.tab == Tab::Service && self.selected_song_item().is_some(),
+            Action::AddWholeBible => self.tab == Tab::Bible && self.bible.current.is_some(),
             Action::AddToService => match self.tab {
                 Tab::Service => self.quick.is_some(),
                 Tab::Settings => false,
@@ -1592,23 +1136,31 @@ impl App {
     /// that work in a field of the main window (search, rename, the designer's undo).
     pub(crate) fn output_action_enabled(&self, a: Action) -> bool {
         match a {
-            Action::Find | Action::RenameItem | Action::Undo | Action::Redo => false,
+            Action::Find | Action::RenameItem | Action::Undo | Action::Redo | Action::EditCell | Action::CopyCell => false,
             Action::ToggleOutput | Action::OutputFullscreen => true,
             a if a.is_navigation() => true,
             // the main window takes no keys while a dialog or key capture is open
-            _ if self.capture.is_some() || self.dialog.is_some() || self.file_dialog.is_some() => false,
+            _ if self.capture.is_some() || self.dialog.is_some() || self.file_busy() => false,
             a => self.action_enabled(a),
         }
     }
 
     /// Keys pressed in the main window.
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.capture.is_some() || self.dialog.is_some() || self.file_dialog.is_some() {
+        if self.capture.is_some() || self.dialog.is_some() || self.file_busy() {
             return;
         }
         let shortcuts = self.settings.shortcuts.clone();
         // in the Service tab a focused button, list row… keeps only the keys it uses itself
         let focus = shortcuts::KeyFocus::of(ctx, self.tab == Tab::Service);
+        // the number after the GoToItem key, letters / digits typed into a bible item's lists:
+        // before the shortcuts and the mark keys
+        if focus != shortcuts::KeyFocus::Text {
+            self.goto_item_keys(ctx);
+            self.bible_item_typing(ctx);
+        } else {
+            self.goto_item = None;
+        }
         let actions = shortcuts.triggered(ctx, focus, |a| self.action_enabled(a));
         if !actions.is_empty() {
             // a shortcut (Ctrl+1, F5, …) closes an open menu, as in other programs
@@ -1647,513 +1199,6 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
-    // Output window
-
-    /// Shows the output window. Presenting keys pressed while it has focus work there too.
-    /// The output (projector) window. It is a *deferred* viewport: it is repainted only
-    /// when its slide changes or it gets input itself, not on every frame of the main
-    /// window. (As an immediate viewport it was painted inside every main frame, and
-    /// each paint waited for that window's vsync, so with two windows — on two screens
-    /// — every frame waited twice and the whole program crawled.)
-    fn show_output(&mut self, ctx: &egui::Context) {
-        let opening = self.output_open && !self.output_was_open;
-        self.output_was_open = self.output_open;
-        if !self.output_open {
-            return;
-        }
-        if opening {
-            // a projector may have been plugged in or out since the screens were looked at;
-            // also a windowed output (F5) opens on the output's screen
-            self.refresh_output_monitor();
-        }
-        let scene = self.output_scene();
-        let enabled: Vec<Action> = Action::ALL.iter().copied().filter(|a| self.output_action_enabled(*a)).collect();
-        let mut save = false;
-        let mut lost = false;
-        let escape;
-        let (actions, jump, fullscreen, close) = {
-            let mut o = self.output.lock().unwrap_or_else(|e| e.into_inner());
-            if opening {
-                // a new window: mark it for Peek on its first frame
-                o.peek_marked = None;
-                o.placing = Some(Placing::new(self.output_fullscreen));
-                o.on_screen = None;
-            }
-            o.target = self.output_monitor.and_then(|i| self.monitors.get(i).cloned().map(|m| (i, m)));
-            o.monitors.clone_from(&self.monitors);
-            if o.scene != scene {
-                o.scene = scene;
-                ctx.request_repaint_of(output_id());
-            }
-            let alert = self.alert.as_ref().map(|(a, _)| a);
-            if o.alert.as_ref().map(|(a, _)| a) != alert {
-                o.alert = alert.map(|a| (a.clone(), Instant::now()));
-                ctx.request_repaint_of(output_id());
-            }
-            if o.clock != self.settings.clock {
-                o.clock = self.settings.clock;
-                ctx.request_repaint_of(output_id());
-            }
-            o.keys_enabled = self.capture.is_none() && self.dialog.is_none() && self.file_dialog.is_none();
-            o.guard_fullscreen = self.output_on_other_screen();
-            // a window (not full screen) shows the pointer, so it can be moved and resized
-            o.hide_cursor = self.settings.output_always_on_top && self.output_fullscreen;
-            o.shortcuts = self.settings.shortcuts.clone();
-            o.enabled = enabled;
-            o.mark_keys = self.mark_keys();
-            // remember the screen the output was shown on (it opens there next time)
-            if let Some(i) = o.on_screen
-                && Some(i) != self.main_monitor
-                && let Some(m) = self.monitors.get(i)
-                && self.settings.output_screen.as_ref() != Some(&crate::screens::ScreenId::of(m))
-            {
-                self.settings.output_screen = Some(crate::screens::ScreenId::of(m));
-                // saved below, once the output's state is let go
-                save = true;
-            }
-            if std::mem::take(&mut o.lost_fullscreen) {
-                lost = true;
-            }
-            escape = std::mem::take(&mut o.escape);
-            (std::mem::take(&mut o.actions), o.jump.take(), o.fullscreen.take(), std::mem::take(&mut o.close))
-        };
-        if lost {
-            self.warn_desktop_took_output(ctx);
-        }
-        if save {
-            self.save_settings();
-        }
-        let shared = self.output.clone();
-        let title = t("output.title");
-        let builder = self.output_viewport(&title);
-        // `--cli`: the program's own window is the output, drawn by `frame`
-        if !self.cli {
-            ctx.show_viewport_deferred(output_id(), builder, move |ui, _class| {
-                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                output_frame(ui, &mut guard, &title, false);
-            });
-        }
-        self.handle_actions(actions, ctx);
-        if let Some((code, n)) = jump {
-            self.jump_to_mark(&code, n);
-        }
-        match fullscreen {
-            // double click on a window: full screen
-            Some(true) if !self.output_fullscreen => {
-                self.output_fullscreen = true;
-                self.send_output_fullscreen(ctx);
-            }
-            // double click or Esc on the full screen output: out of it (asked first when
-            // it is on another screen)
-            Some(_) if self.output_fullscreen => self.request_output_change(OutputChange::Windowed, ctx),
-            _ => {}
-        }
-        if escape {
-            match self.dialog {
-                // Esc in the output window answers the question about it: Cancel (the output
-                // window often keeps the keyboard: Wayland does not let the main window take it)
-                Some(Dialog::LeaveOutput(_)) => {
-                    self.dialog = None;
-                    ctx.request_repaint();
-                }
-                // Esc on the full screen output: out of it (asked first on another screen)
-                None if self.output_fullscreen => self.request_output_change(OutputChange::Windowed, ctx),
-                _ => {}
-            }
-        }
-        if close {
-            // a child window stays open as long as it is shown: not closing = cancelled
-            self.request_output_change(OutputChange::CloseButton, ctx);
-        }
-    }
-
-    /// The desktop took the output out of full screen (it was put back): tells the operator.
-    fn warn_desktop_took_output(&mut self, ctx: &egui::Context) {
-        self.notify(t("output.fullscreen_restored"));
-        ctx.request_repaint_of(ViewportId::ROOT);
-    }
-
-    /// The output window: created as an ordinary window, then put on its screen (see
-    /// [`Placing`]); transparent when the program's windows are (eframe's wgpu renderer does
-    /// not make child windows like the first one by itself).
-    pub fn output_viewport(&self, title: &str) -> egui::ViewportBuilder {
-        egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size([960.0, 540.0])
-            .with_transparent(self.transparent_windows)
-            .with_window_level(if self.settings.output_always_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal })
-    }
-
-    /// The output window is full screen on another screen than the program's, where the
-    /// operator does not see it.
-    pub fn output_on_other_screen(&self) -> bool {
-        self.output_open && self.output_fullscreen && self.output_monitor.is_some() && self.output_monitor != self.main_monitor
-    }
-
-    /// Leaves full screen / closes the output window; while it is full screen on another
-    /// screen, a dialog in the main window asks first (a stray key on the projector window
-    /// must not show the desktop to everybody).
-    pub fn request_output_change(&mut self, change: OutputChange, ctx: &egui::Context) {
-        if !self.output_on_other_screen() {
-            return self.apply_output_change(change, ctx);
-        }
-        if self.dialog.is_none() {
-            self.dialog = Some(Dialog::LeaveOutput(change));
-            // the question is in the main window: bring it to the front
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
-            ctx.request_repaint_of(ViewportId::ROOT);
-        }
-    }
-
-    pub fn apply_output_change(&mut self, change: OutputChange, ctx: &egui::Context) {
-        match change {
-            OutputChange::Windowed => {
-                self.output_fullscreen = false;
-                self.send_output_fullscreen(ctx);
-            }
-            OutputChange::Close => self.output_open = false,
-            OutputChange::CloseButton => {
-                self.output_open = false;
-                self.output_fullscreen = false;
-            }
-        }
-    }
-
-    /// Applies `output_fullscreen` to the output window: full screen on the output's screen
-    /// when there is one, else on the screen the window is on (done step by step by the
-    /// output window itself, see [`Placing`]).
-    fn send_output_fullscreen(&mut self, ctx: &egui::Context) {
-        if self.output_fullscreen {
-            // a projector may have been plugged in or out since the start
-            self.refresh_output_monitor();
-        }
-        let mut o = self.output.lock().unwrap_or_else(|e| e.into_inner());
-        o.target = self.output_monitor.and_then(|i| self.monitors.get(i).cloned().map(|m| (i, m)));
-        o.monitors.clone_from(&self.monitors);
-        o.placing = Some(Placing { next_at: Instant::now(), ..Placing::new(self.output_fullscreen) });
-        drop(o);
-        ctx.request_repaint_of(output_id());
-    }
-
-    // -----------------------------------------------------------------------
-    // Dialogs
-
-    fn show_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = self.dialog.clone() else { return };
-        let mut close = false;
-        let mut next: Option<DialogAction> = None;
-        egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
-            ui.set_max_width(480.0);
-            let mut btn = |ui: &mut egui::Ui, label: String, f: Option<DialogAction>| {
-                if ui.button(label).clicked() {
-                    close = true;
-                    next = f;
-                }
-            };
-            match &dialog {
-                Dialog::Message(m) => {
-                    ui.label(m);
-                    ui.add_space(8.0);
-                    btn(ui, t("ok"), None);
-                }
-                Dialog::FileExists { path, kind } => {
-                    ui.heading(t("dialog.file_exists"));
-                    ui.label(tf("dialog.file_exists_text", &[("file", &path.to_string_lossy())]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let unique = storage::unique_path(path);
-                        let (k1, k2, p1) = (kind.clone(), kind.clone(), path.clone());
-                        btn(
-                            ui,
-                            tf("dialog.save_as_copy", &[("name", &unique.file_name().unwrap_or_default().to_string_lossy())]),
-                            Some(Box::new(move |app| app.write(k1, unique))),
-                        );
-                        btn(ui, t("dialog.overwrite"), Some(Box::new(move |app| app.write(k2, p1))));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::ChangedOnDisk { path } => {
-                    ui.heading(t("dialog.changed_on_disk"));
-                    ui.label(tf("dialog.changed_on_disk_text", &[("file", &path.to_string_lossy())]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        btn(ui, t("service.save_as"), Some(Box::new(|app| app.save_service_as())));
-                        let p = path.clone();
-                        btn(ui, t("dialog.overwrite"), Some(Box::new(move |app| app.write(WriteKind::Service, p))));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::UnsavedService { then } => {
-                    ui.heading(t("dialog.unsaved_service"));
-                    ui.label(t("dialog.unsaved_service_text"));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let th = then.clone();
-                        btn(ui, t("service.save"), Some(Box::new(move |app| app.save_service_then(Some(th)))));
-                        let th = then.clone();
-                        btn(ui, t("dialog.discard"), Some(Box::new(move |app| app.run(th))));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::UnsavedSong { then } => {
-                    ui.heading(t("dialog.unsaved_song"));
-                    ui.label(tf("dialog.unsaved_song_text", &[("title", &self.songs.song.title)]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let th = then.clone();
-                        btn(
-                            ui,
-                            t("songs.save"),
-                            Some(Box::new(move |app| {
-                                app.save_song(false, true);
-                                if !app.songs.dirty {
-                                    app.run(th);
-                                }
-                            })),
-                        );
-                        let th = then.clone();
-                        btn(ui, t("dialog.discard"), Some(Box::new(move |app| app.run(th))));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::UnsavedDesign { then } => {
-                    ui.heading(t("dialog.unsaved_design"));
-                    ui.label(tf("dialog.unsaved_design_text", &[("name", &self.designer.design.name)]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let th = then.clone();
-                        btn(
-                            ui,
-                            t("designer.save"),
-                            Some(Box::new(move |app| {
-                                app.save_design(false, true);
-                                if !app.designer.dirty {
-                                    app.run(th);
-                                }
-                            })),
-                        );
-                        let th = then.clone();
-                        btn(ui, t("dialog.discard"), Some(Box::new(move |app| app.run(th))));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::UnsavedOnQuit => {
-                    ui.heading(t("dialog.unsaved_quit"));
-                    if self.service_dirty {
-                        ui.label(format!("• {}", t("dialog.unsaved_quit_service")));
-                    }
-                    if self.songs.dirty {
-                        ui.label(format!("• {}", tf("dialog.unsaved_quit_song", &[("title", &self.songs.song.title)])));
-                    }
-                    if self.designer.dirty {
-                        ui.label(format!("• {}", tf("dialog.unsaved_quit_design", &[("name", &self.designer.design.name)])));
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        btn(
-                            ui,
-                            t("dialog.save_all_quit"),
-                            Some(Box::new(|app| {
-                                if app.songs.dirty {
-                                    app.save_song(false, true);
-                                }
-                                if app.designer.dirty {
-                                    app.save_design(false, true);
-                                }
-                                if app.songs.dirty || app.designer.dirty || app.dialog.is_some() {
-                                    return; // a song / design could not be saved: stay
-                                }
-                                if app.service_dirty {
-                                    // quits once the service is saved (a new one asks for a file first)
-                                    app.save_service_then(Some(Then::Quit));
-                                } else {
-                                    app.quit_confirmed = true;
-                                }
-                            })),
-                        );
-                        btn(ui, t("dialog.quit_discard"), Some(Box::new(|app| app.quit_confirmed = true)));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::ConfirmQuit => {
-                    ui.heading(t("dialog.confirm_quit"));
-                    ui.label(t("dialog.confirm_quit_text"));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        btn(ui, t("menu.quit"), Some(Box::new(|app| app.quit_confirmed = true)));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::SongTitleClash { as_new } => {
-                    ui.heading(t("dialog.title_clash"));
-                    ui.label(tf("dialog.title_clash_text", &[("title", &self.songs.song.title)]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let a = *as_new;
-                        btn(ui, t("dialog.save_anyway"), Some(Box::new(move |app| app.save_song(a, true))));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::DesignNameClash { as_new } => {
-                    ui.heading(t("dialog.title_clash"));
-                    ui.label(tf("dialog.title_clash_text", &[("title", &self.designer.design.name)]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let a = *as_new;
-                        btn(ui, t("dialog.save_anyway"), Some(Box::new(move |app| app.save_design(a, true))));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::DeleteSong(id) => {
-                    let title = self.lib.song(id).map(|s| s.title.clone()).unwrap_or_default();
-                    ui.label(tf("dialog.delete_song", &[("title", &title)]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let id = id.clone();
-                        btn(
-                            ui,
-                            t("delete"),
-                            Some(Box::new(move |app| {
-                                if let Err(e) = app.lib.delete_song(&id) {
-                                    app.error(e.to_string());
-                                } else if app.songs.song.id == id {
-                                    app.songs.in_library = false;
-                                    app.songs.dirty = true;
-                                }
-                            })),
-                        );
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::DeleteDesign(id) => {
-                    let name = self.lib.design(id).map(|s| s.name.clone()).unwrap_or_default();
-                    ui.label(tf("dialog.delete_design", &[("name", &name)]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let id = id.clone();
-                        btn(
-                            ui,
-                            t("delete"),
-                            Some(Box::new(move |app| {
-                                if let Err(e) = app.lib.delete_design(&id) {
-                                    app.error(e.to_string());
-                                } else if app.designer.design.id == id {
-                                    app.designer.in_library = false;
-                                    app.designer.dirty = true;
-                                }
-                            })),
-                        );
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::RemoveSongColumn(c) => {
-                    let name = self.songs.song.columns.get(*c).map(|c| c.name.clone()).unwrap_or_default();
-                    ui.label(tf("dialog.remove_column", &[("name", &name)]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let c = *c;
-                        btn(
-                            ui,
-                            t("delete"),
-                            Some(Box::new(move |app| {
-                                app.songs.song.remove_column(c);
-                                app.songs.dirty = true;
-                            })),
-                        );
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::LegacyImport => {
-                    self.legacy_import_dialog(ui, &mut close);
-                }
-                Dialog::Alert => {
-                    self.alert_dialog(ui, &mut close);
-                }
-                Dialog::BibleIndexLanguage(suggested) => {
-                    self.bible_index_dialog(ui, suggested, &mut close);
-                }
-                Dialog::LeaveOutput(change) => {
-                    let windowed = *change == OutputChange::Windowed;
-                    ui.heading(t(if windowed { "dialog.output_leave" } else { "dialog.output_close" }));
-                    ui.label(t("dialog.output_other_screen"));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let (change, c) = (*change, ctx.clone());
-                        let yes = t(if windowed { "dialog.output_leave_yes" } else { "dialog.output_close_yes" });
-                        btn(ui, yes, Some(Box::new(move |app| app.apply_output_change(change, &c))));
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-                Dialog::RenameItem(i) => {
-                    let i = *i;
-                    ui.heading(t("service.rename"));
-                    let own = self.service.items.get(i).map(|it| it.own_title()).unwrap_or_default();
-                    ui.weak(tf("service.rename_hint", &[("title", &own)]));
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.rename_text).desired_width(400.0));
-                    if !r.has_focus() && !r.lost_focus() {
-                        r.request_focus();
-                    }
-                    let enter = r.lost_focus() && ui.input(|inp| inp.key_pressed(Key::Enter));
-                    ui.add_space(8.0);
-                    let name = self.rename_text.clone();
-                    let rename: DialogAction = Box::new(move |app| {
-                        app.rename_item(i, &name);
-                    });
-                    if enter {
-                        close = true;
-                        next = Some(rename);
-                    } else {
-                        ui.horizontal(|ui| {
-                            btn(ui, t("ok"), Some(rename));
-                            btn(ui, t("cancel"), None);
-                        });
-                    }
-                }
-                Dialog::DeleteBible(id) => {
-                    let name = self.bible.bibles.iter().find(|b| &b.id == id).map(|b| b.name.clone()).unwrap_or_default();
-                    ui.label(tf("dialog.delete_bible", &[("name", &name)]));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let id = id.clone();
-                        btn(
-                            ui,
-                            t("delete"),
-                            Some(Box::new(move |app| {
-                                Bible::delete(&id);
-                                app.bible_cache.remove(&id);
-                                app.bible.bibles = crate::bible::list_bibles();
-                                if app.bible.current.as_ref().map(|b| b.meta.id == id).unwrap_or(false) {
-                                    app.bible.current = None;
-                                    app.bible.results.clear();
-                                    app.bible.index = None;
-                                }
-                            })),
-                        );
-                        btn(ui, t("cancel"), None);
-                    });
-                }
-            }
-        });
-        // Esc = Cancel (or OK for a plain message) in every dialog
-        if !close && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            close = true;
-            next = None;
-            match dialog {
-                // "Later": ask again on the next start (and not again right away)
-                Dialog::LegacyImport => self.legacy = None,
-                Dialog::BibleIndexLanguage(_) => self.bible.index_choice = None,
-                _ => {}
-            }
-        }
-        if close {
-            self.dialog = None;
-            if let Some(f) = next {
-                f(self);
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // Menu and chrome
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -2164,7 +1209,7 @@ impl App {
                 if let Some(a) = action {
                     b = b.shortcut_text(sc.describe(a));
                 }
-                ui.add(b).clicked()
+                ui.add(b).following_focus().clicked()
             };
             let open_menu = self.alt_nav.open_menu.take();
             let file_menu = ui.menu_button(t("menu.file"), |ui| {
@@ -2179,7 +1224,7 @@ impl App {
                         ui.weak(t("menu.no_recent"));
                     }
                     for r in self.settings.recent_services.clone() {
-                        if ui.button(&r).clicked() {
+                        if ui.button(&r).following_focus().clicked() {
                             self.request(Then::OpenService(Some(PathBuf::from(r))));
                         }
                     }
@@ -2322,6 +1367,18 @@ impl App {
             let live = if self.settings.live_follows_selection { t("status.live_on") } else { t("status.live_off") };
             ui.label(live);
             ui.separator();
+            // also here: a modal is not drawn in the frame it first appears in (egui sizes it
+            // then), and the work starts in the next frame
+            if let Some(job) = &self.file_job {
+                ui.spinner();
+                ui.strong(job.status());
+                ui.separator();
+            }
+            if let Some(status) = self.bible_import_status() {
+                ui.spinner();
+                ui.strong(status);
+                ui.separator();
+            }
             if self.blank {
                 ui.colored_label(LIVE_COLOR, t("status.blank"));
                 ui.separator();
@@ -2531,39 +1588,6 @@ fn place_output_window(o: &mut OutputShared, vctx: &egui::Context) {
     vctx.request_repaint_after(std::time::Duration::from_millis(260));
 }
 
-/// Keys that jump to marked song parts (and number keys to verses).
-#[derive(Default)]
-struct MarkKeys {
-    marks: Vec<(String, KeyBinding)>,
-    numbers: bool,
-}
-
-impl MarkKeys {
-    /// The mark key pressed this frame; keys the focused widget gets (`focus`) are left to it.
-    fn consume(&self, ctx: &egui::Context, focus: shortcuts::KeyFocus) -> Option<(String, Option<u32>)> {
-        if focus == shortcuts::KeyFocus::Text {
-            return None;
-        }
-        let mut jump = None;
-        ctx.input_mut(|i| {
-            for (code, key) in &self.marks {
-                if !focus.takes(key) && key.consume(i) {
-                    jump = Some((code.clone(), None));
-                }
-            }
-            if self.numbers {
-                let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
-                for (n, k) in nums.iter().enumerate() {
-                    if KeyBinding::plain(*k).consume(i) {
-                        jump = Some(("V".into(), Some(n as u32 + 1)));
-                    }
-                }
-            }
-        });
-        jump
-    }
-}
-
 /// Red of everything that is live (and of warnings).
 pub const LIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 80, 80);
 
@@ -2581,6 +1605,16 @@ impl App {
     /// Sends commands to this program (the command line, the MCP server).
     pub fn remote_sender(&self, ctx: &egui::Context) -> crate::remote::Sender {
         crate::remote::Sender::new(self.remote_tx.clone(), ctx.clone())
+    }
+
+    /// What runs whether or not the window is drawn: the commands of the command line / MCP
+    /// and the background work they wait for (after the start's loading).
+    pub fn logic_tick(&mut self, ctx: &egui::Context) {
+        if self.loading.is_some() {
+            return;
+        }
+        self.poll_remote(ctx);
+        self.poll_bible_import(ctx);
     }
 
     /// Runs the commands that came from the command line / the MCP server.
@@ -2657,6 +1691,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Runs before every frame and also while the window is minimized or covered (no frame
+    /// is drawn then): the command line and MCP get their answers anyway.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.logic_tick(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if self.root_window.is_none() {
             self.root_window = frame.winit_window().cloned();
@@ -2766,6 +1806,7 @@ impl App {
         self.poll_file_dialog(&ctx);
         self.poll_legacy_scan(&ctx);
         self.poll_indexing(&ctx);
+        self.poll_bible_import(&ctx);
         self.poll_alert(&ctx);
         if let Some(server) = &self.server {
             server.clock(&self.settings.clock);
@@ -2812,6 +1853,7 @@ impl App {
         self.show_dialog(&ctx);
         self.show_file_dialog_wait(&ctx);
         self.alt_navigation_hint(&ctx);
+        self.goto_item_hint(&ctx);
         self.keyboard_focus_frame(&ctx);
         if self.tab == Tab::Designer {
             self.designer_commit(&ctx);
@@ -2891,3 +1933,30 @@ pub use startup::fraction as startup_fraction;
 
 #[cfg(test)]
 pub use service_tab::ServiceArea;
+
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+
+    /// One pass as eframe makes it, with the desktop's theme `system`.
+    fn pass(ctx: &egui::Context, system: Option<egui::Theme>) {
+        let input = egui::RawInput { system_theme: system, ..Default::default() };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+    }
+
+    #[test]
+    fn the_style_holds_whatever_theme_the_desktop_has() {
+        for dark in [true, false] {
+            for system in [None, Some(egui::Theme::Dark), Some(egui::Theme::Light)] {
+                let ctx = egui::Context::default();
+                App::apply_style(&ctx, &Settings { dark_mode: dark, ..Default::default() });
+                pass(&ctx, system);
+                pass(&ctx, system.map(|t| if t == egui::Theme::Dark { egui::Theme::Light } else { egui::Theme::Dark }));
+                let style = ctx.global_style();
+                assert_eq!(style.visuals.dark_mode, dark, "dark {dark}, desktop {system:?}");
+                assert!(style.spacing.scroll.dormant_handle_opacity > 0.0, "dark {dark}, desktop {system:?}");
+                assert!(style.spacing.scroll.floating_allocated_width > 0.0, "dark {dark}, desktop {system:?}");
+            }
+        }
+    }
+}

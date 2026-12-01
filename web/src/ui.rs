@@ -9,6 +9,8 @@ use crate::shortcuts::{Action, KeyBinding};
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 
 const LIVE: Color32 = Color32::from_rgb(220, 60, 60);
+/// The ➕ of the buttons that add something (as in the program).
+const ADD: Color32 = Color32::from_rgb(66, 150, 255);
 const THUMB_W: f32 = 176.0;
 
 fn thumb(ui: &mut egui::Ui, app: &mut WebApp, scene: &Scene, w: f32, selected: bool, live: bool) -> egui::Response {
@@ -25,6 +27,48 @@ fn thumb(ui: &mut egui::Ui, app: &mut WebApp, scene: &Scene, w: f32, selected: b
         ui.painter().rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Outside);
     }
     r
+}
+
+/// The widget the focus moved to, noticed at the end of the last frame ([`note_focus_move`]).
+fn focus_moved_id() -> egui::Id {
+    egui::Id::unique("web_focus_moved")
+}
+
+/// The focused widget at the end of the last frame.
+fn last_focus_id() -> egui::Id {
+    egui::Id::unique("web_last_focus")
+}
+
+/// An entry of a list, menu or drop-down list that got the keyboard focus (Tab, arrows)
+/// scrolls into view (egui leaves it where it is). egui moves the focus with the arrow keys
+/// only at the end of a frame, so such an entry never sees `gained_focus`: it is told by
+/// [`note_focus_move`] on the next frame.
+fn follow_focus(resp: &egui::Response) {
+    let moved_here = resp.ctx.data(|d| d.get_temp::<egui::Id>(focus_moved_id())) == Some(resp.id);
+    if resp.gained_focus() || (moved_here && resp.has_focus()) {
+        resp.scroll_to_me(None);
+    }
+}
+
+/// At the end of a frame: when the focus moved, the next frame's lists scroll to it.
+fn note_focus_move(ctx: &egui::Context) {
+    let focused = ctx.memory(|m| m.focused());
+    let last = ctx.data(|d| d.get_temp::<egui::Id>(last_focus_id()));
+    ctx.data_mut(|d| match focused {
+        Some(id) => {
+            d.insert_temp(last_focus_id(), id);
+        }
+        None => {
+            d.remove::<egui::Id>(last_focus_id());
+        }
+    });
+    match focused.filter(|f| Some(*f) != last) {
+        Some(id) => {
+            ctx.data_mut(|d| d.insert_temp(focus_moved_id(), id));
+            ctx.request_repaint();
+        }
+        None => ctx.data_mut(|d| d.remove::<egui::Id>(focus_moved_id())),
+    }
 }
 
 fn color_row(ui: &mut egui::Ui, label: &str, c: &mut Rgba) {
@@ -51,10 +95,34 @@ impl WebApp {
             Tab::Settings => self.settings_tab(ui),
         });
         self.dialogs(&ctx);
+        self.goto_item_hint(&ctx);
+        note_focus_move(&ctx);
+        if let Some(text) = self.copy_out.take() {
+            ctx.copy_text(text);
+        }
         self.sync_output();
         self.save_changes();
         // tool calls and the output window's messages arrive between frames
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    }
+
+    /// While an item number is typed after the GoToItem key: the number and its item.
+    fn goto_item_hint(&self, ctx: &egui::Context) {
+        let Some((typed, _)) = &self.goto_item else { return };
+        let n: usize = typed.parse().unwrap_or(0);
+        let title = n.checked_sub(1).and_then(|i| self.service.items.get(i)).map(|it| it.title()).unwrap_or_default();
+        egui::Area::new(egui::Id::unique("goto_item_hint"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 36.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(RichText::new(tf("service.goto_item", &[("n", &format!("{typed}_"))])).strong());
+                    if !title.is_empty() {
+                        ui.label(title);
+                    }
+                    ui.weak(t("service.goto_item_hint"));
+                });
+            });
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -109,6 +177,18 @@ impl WebApp {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(if self.settings.live_follows_selection { t("status.live_on") } else { t("status.live_off") });
+            // a chosen file is opened in the next frame: this frame says what happens
+            if let Some(status) = self.file_status() {
+                ui.separator();
+                ui.spinner();
+                ui.strong(status);
+                // only a pass that is painted counts (egui may discard one and run another)
+                let painted = !ui.ctx().will_discard();
+                if let Some(job) = &mut self.file_job {
+                    job.3 |= painted;
+                }
+                ui.ctx().request_repaint();
+            }
             if self.blank {
                 ui.separator();
                 ui.colored_label(LIVE, t("status.blank"));
@@ -141,7 +221,197 @@ impl WebApp {
     fn service_tab(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("items").resizable(true).default_size(260.0).show(ui, |ui| self.item_list(ui));
         egui::Panel::right("live").resizable(true).default_size(340.0).show(ui, |ui| self.live_panel(ui));
-        egui::CentralPanel::default_margins().show(ui, |ui| self.slides_grid(ui));
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            // a song: its texts in rows and columns instead of the slide pictures
+            if let Some(ItemRef::Service(i)) = self.sel_item
+                && matches!(self.service.items.get(i).map(|it| &it.kind), Some(ItemKind::Song(_)))
+            {
+                self.song_cells(ui, i);
+            } else {
+                self.slides_grid(ui);
+            }
+        });
+    }
+
+    /// A song item: its parts as rows, a cell per column side by side (as high as the longest
+    /// text of the row). Cells are read-only; a click selects one, the edit key lets you type
+    /// into it (a song saved in the library, not changed in the Songs tab), the copy key copies
+    /// it. A row's code selects the part's first slide (double click: live).
+    fn song_cells(&mut self, ui: &mut egui::Ui, i: usize) {
+        let item = self.service.items[i].clone();
+        let ItemKind::Song(mut song) = item.kind.clone() else { return };
+        let r = ItemRef::Service(i);
+        ui.heading(item.title());
+        let lock = self.song_lock(&song);
+        let editable = lock.is_none();
+        if self.service_cell_item.as_deref() != Some(item.id.as_str())
+            || self.service_cell.is_some_and(|(row, c)| row >= song.parts.len() || c >= song.column_count())
+        {
+            self.service_cell = None;
+            self.service_cell_item = Some(item.id.clone());
+        }
+        if self.service_cell.is_none() || !editable {
+            self.service_cell_editing = false;
+        }
+        if let Some(key) = lock {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, t(key));
+                if key == "service.song_differs" && ui.button(format!("⟳ {}", t("service.song_update"))).clicked() {
+                    self.update_song_from_library(&song.id);
+                }
+            });
+        }
+        let sc = self.settings.shortcuts.clone();
+        let cell_hint = tf("service.cell_hint", &[("edit", &sc.describe(Action::EditCell)), ("copy", &sc.describe(Action::CopyCell))]);
+        ui.horizontal_wrapped(|ui| {
+            let any = self.service_cell.is_some();
+            let edit = if self.service_cell_editing { t("service.edit_cell_done") } else { t("service.edit_cell") };
+            if ui.add_enabled(any, egui::Button::new(format!("✏ {edit}"))).on_hover_text(sc.describe(Action::EditCell)).clicked() {
+                self.toggle_cell_edit();
+            }
+            if ui
+                .add_enabled(any, egui::Button::new(format!("📋 {}", t("service.copy_cell"))))
+                .on_hover_text(sc.describe(Action::CopyCell))
+                .clicked()
+            {
+                self.copy_cell();
+            }
+            if !any {
+                ui.weak(&cell_hint);
+            }
+        });
+        // the rows of the selected and the live slide (each row its own, also two rows with
+        // the same code)
+        let slide_rows = song.slide_rows();
+        let sel_row = (self.sel_item == Some(r)).then(|| slide_rows.get(self.sel_slide).copied()).flatten();
+        let live_row = match self.live_pos {
+            Some((lr, s)) if lr == r => slide_rows.get(s).copied(),
+            _ => None,
+        };
+        // the selected slide changed (the slide keys): its row scrolls into view
+        let seen_id = egui::Id::unique("song_cells_selected");
+        let scroll_to_selected = sel_row.is_some() && ui.ctx().data(|d| d.get_temp::<(usize, usize)>(seen_id)) != Some((i, self.sel_slide));
+        ui.ctx().data_mut(|d| d.insert_temp(seen_id, (i, self.sel_slide)));
+        let columns = song.column_count();
+        let names: Vec<String> = (0..columns).map(|c| song.columns.get(c).map(|c| c.name.clone()).unwrap_or_default()).collect();
+        let (sel_cell, editing) = (self.service_cell, self.service_cell_editing && editable);
+        let focus_cell = std::mem::take(&mut self.service_cell_focus);
+        let selected_stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+        let (mut changed, mut clicked, mut double, mut clicked_cell, mut stop_editing) = (false, None, None, None, false);
+        let mut new_row = None;
+        egui::ScrollArea::vertical().id_salt("song_cells").auto_shrink([false, false]).show(ui, |ui| {
+            if columns > 1 {
+                ui.columns(columns, |cols| {
+                    for (c, ui) in cols.iter_mut().enumerate() {
+                        ui.strong(&names[c]);
+                    }
+                });
+            }
+            for (row, part) in song.parts.iter_mut().enumerate() {
+                ui.push_id(("song_row", row), |ui| {
+                    let code = part.code();
+                    let first = slide_rows.iter().position(|x| *x == row);
+                    let mut label = RichText::new(&code).strong();
+                    if live_row == Some(row) {
+                        label = label.color(LIVE);
+                    }
+                    let header = ui.add_enabled(first.is_some(), egui::Button::selectable(sel_row == Some(row), label));
+                    let header = header.on_hover_text(t("service.song_row_hint"));
+                    if header.clicked() {
+                        clicked = first;
+                    }
+                    if header.double_clicked() {
+                        double = first;
+                    }
+                    // a row's cells are as high as its longest text (measured last frame)
+                    let height_id = ui.scope_id().with("height");
+                    let want = ui.ctx().data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
+                    let mut tallest = 0.0f32;
+                    let mut cell = |ui: &mut egui::Ui, c: usize, text: &mut String, hint: &str| {
+                        let selected = sel_cell == Some((row, c));
+                        let typing = selected && editing;
+                        let out = egui::TextEdit::multiline(text)
+                            .id_salt(("song_cell", c))
+                            .hint_text(hint)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(4, 2))
+                            .min_size(Vec2::new(0.0, want))
+                            .interactive(typing)
+                            .cursor_at_end(true)
+                            .show(ui);
+                        tallest = tallest.max(out.galley.size().y + 4.0);
+                        let rect = out.response.rect;
+                        if typing {
+                            if focus_cell {
+                                out.response.request_focus();
+                            } else if out.response.lost_focus() || !out.response.has_focus() {
+                                stop_editing = true;
+                            }
+                        } else if ui.interact(rect, ui.scope_id().with(("cell", c)), Sense::click()).on_hover_text(&cell_hint).clicked() {
+                            clicked_cell = Some((row, c));
+                        }
+                        if selected {
+                            ui.painter().rect_stroke(rect, 2.0, selected_stroke, egui::StrokeKind::Outside);
+                        }
+                        out.response.changed()
+                    };
+                    if columns == 1 {
+                        changed |= cell(ui, 0, &mut part.text, "");
+                    } else {
+                        ui.columns(columns, |cols| {
+                            for (c, ui) in cols.iter_mut().enumerate() {
+                                changed |= cell(ui, c, part.column_text_mut(c), &names[c]);
+                            }
+                        });
+                    }
+                    if (tallest - want).abs() > 0.5 {
+                        ui.ctx().data_mut(|d| d.insert_temp(height_id, tallest));
+                        ui.ctx().request_repaint();
+                    }
+                    if scroll_to_selected && sel_row == Some(row) {
+                        ui.scroll_to_rect(ui.min_rect(), None);
+                    }
+                    ui.add_space(6.0);
+                });
+            }
+            ui.add_enabled_ui(editable, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("songs.add_part"));
+                    for (code, _) in crate::app::MARKS {
+                        let plus = RichText::new("➕").color(ADD);
+                        if ui.button((plus, t(&format!("mark.{code}")))).on_hover_text(t("songs.add_row")).clicked() {
+                            song.add_row(code);
+                            changed = true;
+                            new_row = Some(song.parts.len() - 1);
+                        }
+                    }
+                });
+            });
+        });
+        if changed && editable {
+            self.service_song_changed(song);
+            if let Some(row) = new_row {
+                self.edit_new_row(i, row);
+            }
+        }
+        if stop_editing {
+            self.service_cell_editing = false;
+        }
+        if let Some(cell) = clicked_cell {
+            self.service_cell = Some(cell);
+            self.service_cell_editing = false;
+            if self.sel_item == Some(r) {
+                self.project_cell_row();
+            }
+        }
+        if let Some(s) = clicked {
+            self.select(r, s);
+        }
+        if let Some(s) = double {
+            self.sel_slide = s;
+            self.go_live();
+        }
     }
 
     fn item_list(&mut self, ui: &mut egui::Ui) {
@@ -171,7 +441,9 @@ impl WebApp {
                     }
                     let mut add = None;
                     for s in &self.songs {
-                        if ui.button(&s.title).clicked() {
+                        let r = ui.button(&s.title);
+                        follow_focus(&r);
+                        if r.clicked() {
                             add = Some(s.clone());
                         }
                     }
@@ -203,6 +475,8 @@ impl WebApp {
             ui.separator();
         }
         let mut clicked = None;
+        let mut menu_action: Option<(usize, &str)> = None;
+        self.item_row_ids.clear();
         egui::ScrollArea::vertical().id_salt("item_list").auto_shrink([false, false]).max_height(ui.available_height() - 40.0).show(
             ui,
             |ui| {
@@ -219,15 +493,76 @@ impl WebApp {
                         if live {
                             text = text.color(LIVE);
                         }
-                        if ui.selectable_label(sel, text).clicked() {
+                        let r = ui.selectable_label(sel, text);
+                        self.item_row_ids.push(r.id);
+                        if self.focus_item_row == Some(i) {
+                            // J and the number: the item is shown
+                            r.scroll_to_me(None);
+                        }
+                        if r.clicked() {
                             clicked = Some(i);
                         }
+                        // a right click, or the ItemMenu key (Shift+F10, Menu) on this row
+                        let by_key = self.item_menu == Some(i);
+                        let popup_id = egui::Popup::default_response_id(&r);
+                        let mut menu = egui::Popup::context_menu(&r);
+                        if by_key {
+                            self.item_menu = None;
+                            self.item_menu_focus = true;
+                            menu = menu.open_memory(egui::SetOpenCommand::Bool(true));
+                        }
+                        // opened with the keyboard there is no pointer position: under the row
+                        if by_key
+                            || (egui::Popup::is_id_open(ui.ctx(), popup_id) && egui::Popup::position_of_id(ui.ctx(), popup_id).is_none())
+                        {
+                            menu = menu.at_position(r.rect.left_bottom() + Vec2::new(16.0, 0.0));
+                        }
+                        let focus_first = &mut self.item_menu_focus;
+                        menu.show(|ui| {
+                            for (n, (key, act)) in [
+                                ("service.move_up", "up"),
+                                ("service.move_down", "down"),
+                                ("service.rename", "rename"),
+                                ("service.remove", "remove"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let b = ui.button(t(key));
+                                if n == 0 && *focus_first && !ui.is_sizing_pass() {
+                                    // opened with the keyboard: ↑ ↓ Enter go on from here
+                                    b.request_focus();
+                                    *focus_first = false;
+                                }
+                                if b.clicked() {
+                                    menu_action = Some((i, act));
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
             },
         );
+        self.focus_item_row = None;
+        // a menu opened with the keyboard that closed before its first entry took the focus
+        if !egui::Popup::is_any_open(ui.ctx()) {
+            self.item_menu_focus = false;
+        }
         if let Some(i) = clicked {
             self.select(ItemRef::Service(i), 0);
+        }
+        if let Some((i, act)) = menu_action {
+            // the entries act on the item of the menu, as the buttons below on the selected one
+            if self.sel_item != Some(ItemRef::Service(i)) {
+                self.select(ItemRef::Service(i), 0);
+            }
+            match act {
+                "up" => self.move_item(true),
+                "down" => self.move_item(false),
+                "rename" => self.handle_actions(vec![Action::RenameItem]),
+                _ => self.remove_item(),
+            }
         }
         ui.horizontal_wrapped(|ui| {
             let any = matches!(self.sel_item, Some(ItemRef::Service(_)));
@@ -354,6 +689,7 @@ impl WebApp {
                     }
                     shown += 1;
                     let r = ui.selectable_label(s.id == self.song.id, &s.title);
+                    follow_focus(&r);
                     if r.clicked() {
                         open = Some(s.clone());
                     }
@@ -419,6 +755,7 @@ impl WebApp {
             let mut remove = None;
             let mut swap = None;
             let n = self.song.parts.len();
+            let focus_part = self.focus_part.take();
             for (i, part) in self.song.parts.iter_mut().enumerate() {
                 ui.push_id(i, |ui| {
                     ui.horizontal(|ui| {
@@ -426,7 +763,8 @@ impl WebApp {
                             ui,
                             |ui| {
                                 for (code, _) in crate::app::MARKS {
-                                    ui.selectable_value(&mut part.tag, code.to_string(), t(&format!("mark.{code}")));
+                                    let r = ui.selectable_value(&mut part.tag, code.to_string(), t(&format!("mark.{code}")));
+                                    follow_focus(&r);
                                 }
                             },
                         );
@@ -442,8 +780,14 @@ impl WebApp {
                             remove = Some(i);
                         }
                     });
-                    ui.add(egui::TextEdit::multiline(&mut part.text).desired_rows(4).desired_width(f32::INFINITY))
+                    let r = ui
+                        .add(egui::TextEdit::multiline(&mut part.text).desired_rows(4).desired_width(f32::INFINITY))
                         .on_hover_text(t("songs.part_hint"));
+                    if focus_part == Some(i) {
+                        // a part just added takes the typing
+                        r.request_focus();
+                        r.scroll_to_me(None);
+                    }
                     ui.add_space(6.0);
                 });
             }
@@ -456,9 +800,8 @@ impl WebApp {
             ui.horizontal_wrapped(|ui| {
                 for (code, _) in crate::app::MARKS {
                     if ui.button(format!("➕ {}", t(&format!("mark.{code}")))).clicked() {
-                        let number = self.song.next_number(code);
-                        let number = if *code != "V" && number == 1 { 0 } else { number };
-                        self.song.parts.push(SongPart { tag: code.to_string(), number, text: String::new(), translations: Vec::new() });
+                        self.song.add_row(code);
+                        self.focus_part = Some(self.song.parts.len() - 1);
                     }
                 }
             });
@@ -494,10 +837,10 @@ impl WebApp {
             let mut choose = None;
             egui::ComboBox::from_id_salt("bible_select").selected_text(current).width(260.0).show_ui(ui, |ui| {
                 for m in &self.bibles {
-                    if ui
-                        .selectable_label(self.settings.bible.as_deref() == Some(m.id.as_str()), format!("{} ({})", m.name, m.abbrev))
-                        .clicked()
-                    {
+                    let r =
+                        ui.selectable_label(self.settings.bible.as_deref() == Some(m.id.as_str()), format!("{} ({})", m.name, m.abbrev));
+                    follow_focus(&r);
+                    if r.clicked() {
                         choose = Some(m.id.clone());
                     }
                 }
@@ -566,7 +909,7 @@ impl WebApp {
                 let Some((_, c, v)) = bible.verse(h) else { continue };
                 ui.horizontal_wrapped(|ui| {
                     if let Some(sel) = self.bible.selected.get_mut(i) {
-                        ui.checkbox(sel, "");
+                        follow_focus(&ui.checkbox(sel, ""));
                     }
                     ui.strong(format!("{} {}{sep}{}", bible.book_name(h.book, &lang), c.number, v.number));
                     ui.label(&v.text);
@@ -591,9 +934,9 @@ impl WebApp {
                     .map(|(_, n)| n.to_string())
                     .unwrap_or_else(|| t("settings.browser_language"));
                 egui::ComboBox::from_id_salt("lang").selected_text(shown).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut s.language, String::new(), t("settings.browser_language"));
+                    follow_focus(&ui.selectable_value(&mut s.language, String::new(), t("settings.browser_language")));
                     for (code, name) in crate::i18n::LANGUAGES {
-                        ui.selectable_value(&mut s.language, code.to_string(), *name);
+                        follow_focus(&ui.selectable_value(&mut s.language, code.to_string(), *name));
                     }
                 });
                 ui.end_row();
@@ -699,12 +1042,28 @@ impl WebApp {
             });
             self.apply_settings(s, &ctx);
             ui.separator();
+            self.settings_bible(ui);
+            ui.separator();
             self.settings_shortcuts(ui);
             ui.separator();
             ui.heading(t("settings.data"));
             ui.label(t("settings.data_hint"));
             ui.label(t("settings.webmcp_hint"));
         });
+    }
+
+    /// Settings › Bible: the import (as in the Bible tab) and the bibles installed.
+    fn settings_bible(&mut self, ui: &mut egui::Ui) {
+        ui.heading(t("tab.bible"));
+        if ui.button((RichText::new("➕").color(ADD), t("settings.bible_import"))).on_hover_text(t("bible.import_hint")).clicked() {
+            self.choose_file(Purpose::Bible);
+        }
+        if self.bibles.is_empty() {
+            ui.weak(t("bible.no_bibles"));
+        }
+        for m in &self.bibles {
+            ui.label(format!("{} ({})", m.name, m.abbrev));
+        }
     }
 
     fn settings_shortcuts(&mut self, ui: &mut egui::Ui) {
@@ -736,6 +1095,7 @@ impl WebApp {
             }
         });
         ui.weak(t("settings.shortcuts_hint"));
+        ui.label(t("settings.slide_keys_in_item"));
         egui::Grid::new("shortcuts").striped(true).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
             for a in Action::ALL {
                 ui.label(t(&a.label_key()));

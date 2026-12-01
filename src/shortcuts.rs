@@ -19,6 +19,9 @@ impl KeyBinding {
     pub const fn ctrl(key: Key) -> Self {
         Self { key, ctrl: true, shift: false, alt: false }
     }
+    pub const fn shift(key: Key) -> Self {
+        Self { key, ctrl: false, shift: true, alt: false }
+    }
     pub const fn ctrl_shift(key: Key) -> Self {
         Self { key, ctrl: true, shift: true, alt: false }
     }
@@ -100,9 +103,17 @@ pub enum Action {
     SaveAs,
     /// Rename the selected service item (Service tab).
     RenameItem,
+    /// Opens the context menu of a service item (as a right click on it).
+    ItemMenu,
+    /// Edit the selected cell of a song item (Service tab); again: stop editing.
+    EditCell,
+    /// Copy the text of the selected cell of a song item (Service tab).
+    CopyCell,
     /// "Add to service" of the open tab: the open song / design, the selected bible verses,
     /// the quick passage (Service tab).
     AddToService,
+    /// Bible tab: the whole bible to the service (an item that shows any verse).
+    AddWholeBible,
     /// Play / pause the video (Service tab: the selected or the live video).
     VideoPlayPause,
     /// Video 5 seconds forward.
@@ -115,6 +126,8 @@ pub enum Action {
     LastSlide,
     NextItem,
     PrevItem,
+    /// Go to item number N of the service (the key, then one or two digits).
+    GoToItem,
     GoLive,
     ToggleLive,
     Blank,
@@ -143,7 +156,11 @@ impl Action {
         Action::Save,
         Action::SaveAs,
         Action::RenameItem,
+        Action::ItemMenu,
+        Action::EditCell,
+        Action::CopyCell,
         Action::AddToService,
+        Action::AddWholeBible,
         // before the slide keys: on a video they take Space / ← / → first
         Action::VideoPlayPause,
         Action::VideoForward,
@@ -154,6 +171,7 @@ impl Action {
         Action::LastSlide,
         Action::NextItem,
         Action::PrevItem,
+        Action::GoToItem,
         Action::GoLive,
         Action::ToggleLive,
         Action::Blank,
@@ -207,22 +225,6 @@ impl Action {
         matches!(self, Action::VideoPlayPause | Action::VideoForward | Action::VideoBack)
     }
 
-    /// Default keys of older versions that were changed since: saved settings with exactly
-    /// these keys get the new defaults (0.1.x: Freeze was F8, Space was also the next slide;
-    /// 0.2.x: Ctrl+3 / Ctrl+4 were the designer / the bible).
-    pub fn old_defaults(self) -> Option<Vec<KeyBinding>> {
-        use Key::*;
-        let p = KeyBinding::plain;
-        match self {
-            Action::Freeze => Some(vec![p(F8)]),
-            Action::NextSlide => Some(vec![p(ArrowDown), p(PageDown), p(ArrowRight), p(Space)]),
-            // 0.2.x: the tabs were Service, Songs, Slide designer, Bible
-            Action::TabDesigner => Some(vec![KeyBinding::ctrl(Num3)]),
-            Action::TabBible => Some(vec![KeyBinding::ctrl(Num4)]),
-            _ => None,
-        }
-    }
-
     pub fn defaults(self) -> Vec<KeyBinding> {
         use Key::*;
         let p = KeyBinding::plain;
@@ -233,8 +235,14 @@ impl Action {
             Action::Save => vec![c(S)],
             Action::SaveAs => vec![KeyBinding::ctrl_shift(S)],
             Action::RenameItem => vec![p(F2)],
+            // as in other programs: Shift+F10 and the keyboard's Menu key ("right click")
+            Action::ItemMenu => vec![KeyBinding::shift(F10), p(Menu)],
+            // with Ctrl: they work while typing in the cell too
+            Action::EditCell => vec![c(E)],
+            Action::CopyCell => vec![KeyBinding::ctrl_shift(C)],
             // works while typing too (Ctrl), e.g. in the bible search or the song text
             Action::AddToService => vec![c(Enter)],
+            Action::AddWholeBible => vec![KeyBinding::ctrl_shift(Enter)],
             Action::VideoPlayPause => vec![p(Space)],
             Action::VideoForward => vec![p(ArrowRight)],
             Action::VideoBack => vec![p(ArrowLeft)],
@@ -245,6 +253,8 @@ impl Action {
             Action::LastSlide => vec![p(End)],
             Action::NextItem => vec![c(ArrowDown), c(PageDown)],
             Action::PrevItem => vec![c(ArrowUp), c(PageUp)],
+            // J (jump), then the item's number
+            Action::GoToItem => vec![p(J)],
             Action::GoLive => vec![p(Enter)],
             Action::ToggleLive => vec![p(L)],
             Action::Blank => vec![p(Period)],
@@ -255,7 +265,7 @@ impl Action {
             Action::Find => vec![c(F)],
             Action::TabService => vec![c(Num1)],
             Action::TabSongs => vec![c(Num2)],
-            // in the order of the tabs (0.2.x: designer Ctrl+3, bible Ctrl+4)
+            // in the order of the tabs
             Action::TabBible => vec![c(Num3)],
             Action::TabDesigner => vec![c(Num4)],
             Action::TabSettings => vec![c(Num5)],

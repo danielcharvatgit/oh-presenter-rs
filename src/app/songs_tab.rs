@@ -1,3 +1,4 @@
+use super::keynav::Following;
 use super::{App, Dialog, FollowFocus, Then, WriteKind};
 use crate::i18n::{t, tf};
 use crate::model::*;
@@ -184,13 +185,22 @@ impl App {
         let mut remove = None;
         let mut swap = None;
         let n = song.parts.len();
+        let focus_part = self.songs.focus_part.take();
+        // a new part's (first) text field takes the typing
+        let take_focus = |r: &egui::Response, i: usize| {
+            if focus_part == Some(i) {
+                r.request_focus();
+                r.scroll_to_me(None);
+            }
+        };
         for (i, part) in song.parts.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
                     let current = marks.iter().find(|m| m.code == part.tag).map(|m| m.display_name()).unwrap_or_else(|| part.tag.clone());
                     egui::ComboBox::from_id_salt("tag").selected_text(current).show_ui(ui, |ui| {
                         for m in &marks {
-                            if ui.selectable_value(&mut part.tag, m.code.clone(), format!("{} ({})", m.display_name(), m.code)).changed() {
+                            let r = ui.selectable_value(&mut part.tag, m.code.clone(), format!("{} ({})", m.display_name(), m.code));
+                            if r.following_focus().changed() {
                                 changed = true;
                             }
                         }
@@ -209,7 +219,9 @@ impl App {
                     }
                 });
                 if columns == 1 {
-                    changed |= ui.add(egui::TextEdit::multiline(&mut part.text).desired_rows(4).desired_width(f32::INFINITY)).changed();
+                    let r = ui.add(egui::TextEdit::multiline(&mut part.text).desired_rows(4).desired_width(f32::INFINITY));
+                    take_focus(&r, i);
+                    changed |= r.changed();
                 } else {
                     ui.columns(columns, |cols| {
                         for (c, ui) in cols.iter_mut().enumerate() {
@@ -218,7 +230,11 @@ impl App {
                                 .hint_text(&names[c])
                                 .desired_rows(4)
                                 .desired_width(f32::INFINITY);
-                            changed |= ui.add(edit).changed();
+                            let r = ui.add(edit);
+                            if c == 0 {
+                                take_focus(&r, i);
+                            }
+                            changed |= r.changed();
                         }
                     });
                 }
@@ -237,10 +253,9 @@ impl App {
             ui.label(t("songs.add_part"));
             for m in &marks {
                 if ui.button(m.display_name()).clicked() {
-                    let number = song.next_number(&m.code);
-                    let number = if m.code != "V" && number == 1 { 0 } else { number };
-                    song.parts.push(SongPart { tag: m.code.clone(), number, text: String::new(), translations: Vec::new() });
+                    song.add_row(&m.code);
                     changed = true;
+                    self.songs.focus_part = Some(song.parts.len() - 1);
                 }
             }
         });

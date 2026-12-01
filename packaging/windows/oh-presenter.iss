@@ -7,7 +7,7 @@
 ; (get-ffmpeg.ps1 downloads them); without them the installer is built without video.
 
 #define AppName "oh! Presenter"
-#define AppVersion "0.3.0"
+#define AppVersion "0.3.1"
 #define AppExe "oh-presenter-rs.exe"
 
 ; where cargo put the exe: native Windows build, or cross build with --target
@@ -33,7 +33,7 @@ UninstallDisplayIcon={app}\{#AppExe}
 SetupIconFile=..\..\assets\icon.ico
 LicenseFile=..\..\LICENSE
 OutputDir=..\..\target\installer
-OutputBaseFilename=oh-presenter-rs-setup-{#AppVersion}
+OutputBaseFilename=oh-presenter-rs-setup_v{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

@@ -179,7 +179,7 @@ impl App {
     ///   ← → move it (Shift+← → in bigger steps);
     /// * Ctrl+Shift+← → go to the previous / next column.
     pub fn service_column_keys(&mut self, ctx: &egui::Context) {
-        if self.tab != Tab::Service || self.dialog.is_some() || self.file_dialog.is_some() || self.capture.is_some() {
+        if self.tab != Tab::Service || self.dialog.is_some() || self.file_busy() || self.capture.is_some() {
             return;
         }
         let Some((left_id, right_id)) = self.service_cols.panels else { return };
@@ -321,6 +321,12 @@ impl App {
                 );
                 painter.galley(egui::pos2(text_rect.left(), text_rect.center().y - galley.size().y / 2.0), galley, visuals.text_color());
                 let r = r.on_hover_text(item.title());
+                if self.focus_item_row == Some(i) {
+                    // the GoToItem key (J and the number)
+                    r.request_focus();
+                    r.scroll_to_me(None);
+                    self.focus_item_row = None;
+                }
                 if r.clicked() {
                     self.sel_item = Some(ItemRef::Service(i));
                     self.sel_slide = 0;
@@ -328,8 +334,22 @@ impl App {
                 if r.double_clicked() {
                     action = Some((i, "live"));
                 }
-                r.context_menu(|ui| {
-                    for (key, act) in [
+                // a right click, or the ItemMenu key (Shift+F10, Menu) on this row
+                let by_key = self.item_menu == Some(i);
+                let popup_id = egui::Popup::default_response_id(&r);
+                let mut menu = egui::Popup::context_menu(&r);
+                if by_key {
+                    self.item_menu = None;
+                    self.item_menu_focus = true;
+                    menu = menu.open_memory(egui::SetOpenCommand::Bool(true));
+                }
+                // opened with the keyboard there is no pointer position: next to the row
+                if by_key || (egui::Popup::is_id_open(ui.ctx(), popup_id) && egui::Popup::position_of_id(ui.ctx(), popup_id).is_none()) {
+                    menu = menu.at_position(egui::pos2(thumb.right() + 8.0, rect.bottom()));
+                }
+                let focus_first = &mut self.item_menu_focus;
+                menu.show(|ui| {
+                    for (n, (key, act)) in [
                         ("service.move_up", "up"),
                         ("service.move_down", "down"),
                         ("service.edit", "edit"),
@@ -337,8 +357,16 @@ impl App {
                         ("service.duplicate", "dup"),
                         ("background.item_menu", "background"),
                         ("service.remove", "remove"),
-                    ] {
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
                         let b = ui.button(t(key));
+                        if n == 0 && *focus_first && !ui.is_sizing_pass() {
+                            // opened with the keyboard: ↑ ↓ Enter go on from here
+                            b.request_focus();
+                            *focus_first = false;
+                        }
                         let b = if act == "rename" { b.on_hover_text(sc.describe(Action::RenameItem)) } else { b };
                         if b.clicked() {
                             action = Some((i, act));
@@ -348,6 +376,10 @@ impl App {
                 });
             }
         });
+        // a menu opened with the keyboard that closed before its first entry took the focus
+        if !egui::Popup::is_any_open(ui.ctx()) {
+            self.item_menu_focus = false;
+        }
         ui.separator();
         ui.horizontal(|ui| {
             let sel = match self.sel_item {
@@ -490,7 +522,9 @@ impl App {
                         if !q.is_empty() && !crate::storage::fold(&s.title).contains(&q) {
                             continue;
                         }
-                        if ui.button(&s.title).clicked() {
+                        let r = ui.button(&s.title);
+                        super::keynav::follow_focus(&r);
+                        if r.clicked() {
                             add = Some(s.clone());
                         }
                     }
@@ -508,7 +542,9 @@ impl App {
                 let mut add = None;
                 egui::ScrollArea::vertical().max_height(320.0).show_following_focus(ui, |ui| {
                     for d in &self.lib.designs {
-                        if ui.button(&d.name).clicked() {
+                        let r = ui.button(&d.name);
+                        super::keynav::follow_focus(&r);
+                        if r.clicked() {
                             add = Some(d.clone());
                         }
                     }
@@ -539,6 +575,444 @@ impl App {
         });
     }
 
+    /// Why the song of a service item cannot be edited in the Service tab (a translation
+    /// key), or `None` when it can: it must be saved in the library (Songs tab), and the Songs
+    /// tab must not have it open with unsaved changes.
+    /// The service's copy must also be the library's song: an older copy (the song was
+    /// changed in the Songs tab after the service was saved) would overwrite the newer song.
+    pub fn service_song_lock(&self, song: &Song) -> Option<&'static str> {
+        match self.lib.songs.iter().find(|s| s.id == song.id) {
+            None => Some("service.song_not_saved"),
+            Some(_) if self.songs.song.id == song.id && self.songs.dirty => Some("service.song_edited_in_songs"),
+            Some(lib) if lib != song => Some("service.song_differs"),
+            Some(_) => None,
+        }
+    }
+
+    /// Replaces the service's copies of a song with the library's song (when they differ).
+    pub fn update_song_from_library(&mut self, song_id: &str) -> bool {
+        let Some(lib) = self.lib.songs.iter().find(|s| s.id == song_id).cloned() else { return false };
+        let mut updated = false;
+        for it in &mut self.service.items {
+            if let ItemKind::Song(s) = &mut it.kind
+                && s.id == lib.id
+                && *s != lib
+            {
+                *s = lib.clone();
+                updated = true;
+            }
+        }
+        if updated {
+            self.service_dirty = true;
+            self.refresh_live();
+        }
+        updated
+    }
+
+    /// A song edited in the Service tab: every copy in the service, the library (saved) and
+    /// the Songs tab (when it shows the song unchanged) get it.
+    pub fn service_song_changed(&mut self, song: Song) {
+        for it in &mut self.service.items {
+            if let ItemKind::Song(s) = &mut it.kind
+                && s.id == song.id
+            {
+                *s = song.clone();
+            }
+        }
+        self.service_dirty = true;
+        if self.songs.song.id == song.id && !self.songs.dirty {
+            self.songs.song = song.clone();
+        }
+        // the song file's backup is made once, at the first change here (not on every key)
+        let backup = self.service_song_backed_up.insert(song.id.clone());
+        if let Err(e) = self.lib.save_song_with_backup(&song, backup) {
+            self.error(tf("error.save", &[("file", &song.title), ("err", &e.to_string())]));
+        }
+    }
+
+    /// The selected service item when it is a song: its index and song.
+    pub fn selected_song_item(&self) -> Option<(usize, &Song)> {
+        let Some(ItemRef::Service(i)) = self.sel_item else { return None };
+        match &self.service.items.get(i)?.kind {
+            ItemKind::Song(s) => Some((i, s)),
+            _ => None,
+        }
+    }
+
+    /// Selects a cell of the selected song item (as a click on it does).
+    pub fn select_cell(&mut self, row: usize, column: usize) -> Result<(), String> {
+        let (i, song) = self.selected_song_item().ok_or("the selected item is not a song")?;
+        let (rows, columns) = (song.parts.len(), song.column_count());
+        if row >= rows || column >= columns {
+            return Err(format!("row {}, column {}: the song has rows 1–{rows} and columns 1–{columns}", row + 1, column + 1));
+        }
+        self.service_cell = Some((row, column));
+        self.service_cell_item = Some(self.service.items[i].id.clone());
+        self.service_cell_editing = false;
+        Ok(())
+    }
+
+    /// A click on a cell (and `song-item select`): selects it; in live mode its row is
+    /// projected too (unless the live slide is already one of that row's).
+    pub fn click_cell(&mut self, row: usize, column: usize) -> Result<(), String> {
+        self.select_cell(row, column)?;
+        self.project_cell_row();
+        Ok(())
+    }
+
+    /// Live mode: the first slide of the selected cell's row goes live, unless the live slide
+    /// already belongs to that row (a part with several slides keeps its page).
+    fn project_cell_row(&mut self) {
+        if !self.settings.live_follows_selection {
+            return;
+        }
+        let Some((i, song)) = self.selected_song_item() else { return };
+        let Some((row, _)) = self.service_cell else { return };
+        let r = ItemRef::Service(i);
+        let slides = self.slides_of(r);
+        let live_row = match self.live_pos {
+            Some((lr, s)) if lr == r => slide_row(song, s),
+            _ => None,
+        };
+        if live_row == Some(row) {
+            return;
+        }
+        // a part sung several times (a chorus): its next time after the slide shown now,
+        // else its first
+        let from = match self.live_pos {
+            Some((lr, s)) if lr == r => s,
+            _ if self.sel_item == Some(r) => self.sel_slide,
+            _ => 0,
+        };
+        let of_row: Vec<usize> = (0..slides.len()).filter(|&k| slide_row(song, k) == Some(row)).collect();
+        if let Some(&k) = of_row.iter().find(|&&k| k > from).or(of_row.first()) {
+            self.select(r, k);
+        }
+    }
+
+    /// Live mode: the selected cell moves to the row of the live slide of a song item (its
+    /// column kept), so the cell and the projection stay together. Called when something
+    /// goes live; a cell being typed into stays.
+    pub(super) fn sync_cell_to_live(&mut self) {
+        if !self.settings.live_follows_selection || self.service_cell_editing {
+            return;
+        }
+        let Some((ItemRef::Service(i), s)) = self.live_pos else { return };
+        let Some(item) = self.service.items.get(i) else { return };
+        let ItemKind::Song(song) = &item.kind else { return };
+        let Some(row) = slide_row(song, s) else { return };
+        let own = self.service_cell_item.as_deref() == Some(item.id.as_str());
+        let column = if own { self.service_cell.map(|(_, c)| c).unwrap_or(0) } else { 0 };
+        let column = column.min(song.column_count().saturating_sub(1));
+        self.service_cell_item = Some(item.id.clone());
+        self.service_cell = Some((row, column));
+    }
+
+    /// The ItemMenu key (Shift+F10, Menu): the context menu of the item row focused with the
+    /// keyboard, else of the selected item (as a right click on it).
+    pub(super) fn open_item_menu(&mut self, ctx: &egui::Context) {
+        // not while typing (as in the web edition): the field keeps the keyboard
+        if ctx.text_edit_focused() {
+            return;
+        }
+        let focused = ctx.memory(|m| m.focused());
+        let row = focused.and_then(|f| self.service_row_ids.iter().position(|id| *id == f)).or(match self.sel_item {
+            Some(ItemRef::Service(i)) => Some(i),
+            _ => None,
+        });
+        if let Some(i) = row.filter(|i| *i < self.service.items.len()) {
+            self.item_menu = Some(i);
+            self.alt_nav.keyboard_focus = true;
+            ctx.request_repaint();
+        }
+    }
+
+    /// The song of item `item`, when it is a song.
+    pub(super) fn song_of(&self, item: ItemRef) -> Option<crate::model::Song> {
+        match &self.item(item)?.kind {
+            ItemKind::Song(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// A row just added to the song of service item `i` (the Add buttons, `song-item add=`):
+    /// its first cell is selected and takes the typing at once.
+    pub fn edit_new_row(&mut self, i: usize, row: usize) {
+        let Some(item) = self.service.items.get(i) else { return };
+        self.service_cell_item = Some(item.id.clone());
+        self.service_cell = Some((row, 0));
+        self.service_cell_editing = true;
+        self.service_cell_focus = true;
+    }
+
+    /// The text of the selected cell of the selected song item.
+    pub fn cell_text(&self) -> Option<String> {
+        let (i, song) = self.selected_song_item()?;
+        if self.service_cell_item.as_deref() != Some(self.service.items[i].id.as_str()) {
+            return None;
+        }
+        let (row, column) = self.service_cell?;
+        Some(song.parts.get(row)?.column_text(column).to_string())
+    }
+
+    /// The edit key (and button): the selected cell takes typing, or stops taking it. A song
+    /// that cannot be edited says why.
+    pub fn toggle_cell_edit(&mut self) {
+        if self.service_cell_editing {
+            self.service_cell_editing = false;
+            return;
+        }
+        if self.cell_text().is_none() {
+            self.notify(t("service.no_cell"));
+            return;
+        }
+        let lock = self.selected_song_item().and_then(|(_, song)| self.service_song_lock(song));
+        if let Some(key) = lock {
+            self.notify(t(key));
+            return;
+        }
+        self.service_cell_editing = true;
+        self.service_cell_focus = true;
+    }
+
+    /// The copy key (and button): the selected cell's text to the clipboard.
+    pub fn copy_cell(&mut self, ctx: &egui::Context) {
+        match self.cell_text() {
+            Some(text) => {
+                let short: String = text.replace('\n', " / ").chars().take(60).collect();
+                ctx.copy_text(text);
+                self.notify(tf("service.cell_copied", &[("text", &short)]));
+            }
+            None => self.notify(t("service.no_cell")),
+        }
+    }
+
+    /// A song item in the middle column (diagramS.odg page 2): its parts as rows, one text
+    /// field per column side by side (as high as the longest text of the row), the Songs
+    /// tab's buttons for adding rows under them. Its title, order and columns are edited in
+    /// the Songs tab only. A row's code selects the part's first slide (double click: live).
+    fn service_song_editor(&mut self, ui: &mut egui::Ui, item_ref: ItemRef, item: &ServiceItem) {
+        let ItemKind::Song(song) = &item.kind else { return };
+        let mut song = song.clone();
+        let lock = self.service_song_lock(&song);
+        let editable = lock.is_none() && matches!(item_ref, ItemRef::Service(_));
+        // a cell selected in another item (or a row that is gone) is not this item's
+        if self.service_cell_item.as_deref() != Some(item.id.as_str())
+            || self.service_cell.is_some_and(|(r, c)| r >= song.parts.len() || c >= song.column_count())
+        {
+            self.service_cell = None;
+            self.service_cell_item = Some(item.id.clone());
+        }
+        if self.service_cell.is_none() || !editable {
+            self.service_cell_editing = false;
+        }
+        if let Some(key) = lock {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, t(key));
+                if key == "service.song_differs" && ui.button(format!("⟳ {}", t("service.song_update"))).clicked() {
+                    self.update_song_from_library(&song.id);
+                }
+            });
+        }
+        // the selected cell: edit it (then type), copy its text — also by their keys
+        let sc = self.settings.shortcuts.clone();
+        let cell_hint = tf("service.cell_hint", &[("edit", &sc.describe(Action::EditCell)), ("copy", &sc.describe(Action::CopyCell))]);
+        ui.horizontal_wrapped(|ui| {
+            let any = self.service_cell.is_some();
+            let edit = if self.service_cell_editing { t("service.edit_cell_done") } else { t("service.edit_cell") };
+            let hint = format!("{} ({})", t("action.EditCell"), sc.describe(Action::EditCell));
+            if ui.add_enabled(any, egui::Button::new(format!("✏ {edit}"))).on_hover_text(hint).clicked() {
+                self.toggle_cell_edit();
+            }
+            let hint = format!("{} ({})", t("action.CopyCell"), sc.describe(Action::CopyCell));
+            if ui.add_enabled(any, egui::Button::new(format!("📋 {}", t("service.copy_cell")))).on_hover_text(hint).clicked() {
+                self.copy_cell(ui.ctx());
+            }
+            if !any {
+                ui.weak(&cell_hint);
+            }
+        });
+        // the rows of the selected and the live slide (each row its own, also two rows with
+        // the same code)
+        let slide_rows = song.slide_rows();
+        let sel_row = (self.sel_item == Some(item_ref)).then(|| slide_rows.get(self.sel_slide).copied()).flatten();
+        let live_row = match self.live_pos {
+            Some((r, s)) if r == item_ref => slide_rows.get(s).copied(),
+            _ => None,
+        };
+        let scroll_to_selected = std::mem::take(&mut self.scroll_pending) && sel_row.is_some();
+        let columns = song.column_count();
+        let names: Vec<String> = (0..columns).map(|c| song.columns.get(c).map(|c| c.name.clone()).unwrap_or_default()).collect();
+        let marks = self.settings.marks.clone();
+        let mut changed = false;
+        let mut new_row = None;
+        let mut clicked = None;
+        let mut double = None;
+        let sel_cell = self.service_cell;
+        let editing = self.service_cell_editing && editable;
+        let focus_cell = std::mem::take(&mut self.service_cell_focus);
+        let mut clicked_cell = None;
+        let mut stop_editing = false;
+        let selected_stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+        // the item's picture goes under the rows and columns (painted once their size is known)
+        let picture_at = ui.painter().add(egui::Shape::Noop);
+        let rows_top = ui.cursor().top();
+        let field_fill = item.background.as_ref().map(|_| {
+            let c = ui.visuals().extreme_bg_color;
+            egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), FIELD_ALPHA)
+        });
+        if columns > 1 {
+            ui.columns(columns, |cols| {
+                for (c, ui) in cols.iter_mut().enumerate() {
+                    ui.strong(&names[c]);
+                }
+            });
+        }
+        for (row, part) in song.parts.iter_mut().enumerate() {
+            ui.push_id(("service_song_row", row), |ui| {
+                let code = part.code();
+                let first = slide_rows.iter().position(|r| *r == row);
+                let mut label = RichText::new(&code).strong();
+                if live_row == Some(row) {
+                    label = label.color(LIVE_COLOR);
+                }
+                let header = ui.add_enabled(first.is_some(), egui::Button::selectable(sel_row == Some(row), label));
+                let header = header.on_hover_text(t("service.song_row_hint"));
+
+                if row == 0 {
+                    self.service_cols.first[1] = Some(header.id);
+                }
+                if header.clicked() {
+                    clicked = first;
+                }
+                if header.double_clicked() {
+                    double = first;
+                }
+                // the fields of a row are as high as the longest text in it (measured last frame)
+                let height_id = ui.scope_id().with("height");
+                let want = ui.ctx().data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
+                let mut tallest = 0.0f32;
+                // a cell is read-only: a click selects it; only the selected one, after the edit
+                // key, takes typing
+                let mut field = |ui: &mut egui::Ui, c: usize, text: &mut String, hint: &str| {
+                    let selected = sel_cell == Some((row, c));
+                    let typing = selected && editing;
+                    let mut edit = egui::TextEdit::multiline(text);
+                    if let Some(fill) = field_fill {
+                        edit = edit.background_color(fill);
+                    }
+                    let out = edit
+                        .id_salt(("service_song_cell", c))
+                        .hint_text(hint)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(4, 2))
+                        .min_size(Vec2::new(0.0, want))
+                        .interactive(typing)
+                        .cursor_at_end(true)
+                        .show(ui);
+                    // the text's own height and the field's margins (not the field: it may be
+                    // stretched to `want`, which would never let it shrink again)
+                    tallest = tallest.max(out.galley.size().y + 4.0);
+                    let rect = out.response.rect;
+                    if typing {
+                        if focus_cell {
+                            out.response.request_focus();
+                        } else if out.response.lost_focus() || !out.response.has_focus() {
+                            // Esc, a click elsewhere
+                            stop_editing = true;
+                        }
+                    } else if ui.interact(rect, ui.scope_id().with(("cell", c)), egui::Sense::click()).on_hover_text(&cell_hint).clicked() {
+                        clicked_cell = Some((row, c));
+                    }
+                    if selected {
+                        ui.painter().rect_stroke(rect, 2.0, selected_stroke, egui::StrokeKind::Outside);
+                    }
+                    out.response.changed()
+                };
+                if columns == 1 {
+                    changed |= field(ui, 0, &mut part.text, "");
+                } else {
+                    ui.columns(columns, |cols| {
+                        for (c, ui) in cols.iter_mut().enumerate() {
+                            changed |= field(ui, c, part.column_text_mut(c), &names[c]);
+                        }
+                    });
+                }
+                if (tallest - want).abs() > 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(height_id, tallest));
+                    ui.ctx().request_repaint();
+                }
+                // the slide keys moved to this row: it scrolls into view
+                if scroll_to_selected && sel_row == Some(row) {
+                    ui.scroll_to_rect(ui.min_rect(), None);
+                }
+                ui.add_space(6.0);
+            });
+        }
+        let rows =
+            egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), rows_top), egui::pos2(ui.max_rect().right(), ui.cursor().top()));
+        self.item_picture(ui, item, rows, picture_at);
+        if song.parts.is_empty() {
+            ui.weak(t("service.no_slides"));
+        }
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("songs.add_part"));
+                for m in &marks {
+                    if ui.button((super::plus_icon(), m.display_name())).on_hover_text(t("songs.add_row")).clicked() {
+                        song.add_row(&m.code);
+                        changed = true;
+                        new_row = Some(song.parts.len() - 1);
+                    }
+                }
+            });
+        });
+        if changed && editable {
+            self.service_song_changed(song);
+            if let (Some(row), ItemRef::Service(i)) = (new_row, item_ref) {
+                self.edit_new_row(i, row);
+            }
+        }
+        if stop_editing {
+            self.service_cell_editing = false;
+        }
+        if let Some(cell) = clicked_cell {
+            self.service_cell = Some(cell);
+            self.service_cell_editing = false;
+            if matches!(item_ref, ItemRef::Service(_)) && self.sel_item == Some(item_ref) {
+                self.project_cell_row();
+            }
+        }
+        if let Some(i) = clicked {
+            self.select(item_ref, i);
+        }
+        if let Some(i) = double {
+            self.sel_item = Some(item_ref);
+            self.sel_slide = i;
+            self.go_live();
+        }
+    }
+
+    /// The item's own background picture, softly blurred, filling `rect` (cropped to keep its
+    /// shape) under a veil of the panel's colour, so the texts on it stay readable. Painted
+    /// into the place `at` reserved before the texts.
+    fn item_picture(&mut self, ui: &egui::Ui, item: &ServiceItem, rect: egui::Rect, at: egui::layers::ShapeIdx) {
+        let Some(pic) = &item.background else { return };
+        if rect.height() < 1.0 || rect.width() < 1.0 {
+            return;
+        }
+        let Some(tex) = self.textures.get_blurred(ui.ctx(), &pic.media) else { return };
+        let ratio = if pic.width > 0 && pic.height > 0 { pic.width as f32 / pic.height as f32 } else { CANVAS_W / CANVAS_H };
+        let uv = cover_uv(ratio, rect.width() / rect.height());
+        let veil = ui.visuals().panel_fill;
+        let veil = egui::Color32::from_rgba_unmultiplied(veil.r(), veil.g(), veil.b(), VEIL_ALPHA);
+        ui.painter().set(
+            at,
+            egui::Shape::Vec(vec![egui::Shape::image(tex.id(), rect, uv, egui::Color32::WHITE), egui::Shape::rect_filled(rect, 0.0, veil)]),
+        );
+    }
+
     fn slides_panel(&mut self, ui: &mut egui::Ui) {
         let Some(item_ref) = self.sel_item else {
             ui.centered_and_justified(|ui| ui.weak(t("service.select_item")));
@@ -551,6 +1025,17 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading(format!("{} {}", item.icon(), item.title()));
         });
+
+        // a song: its texts instead of the slide pictures (diagramS.odg page 2)
+        if matches!(item.kind, ItemKind::Song(_)) {
+            egui::ScrollArea::vertical().id_salt("service_song").auto_shrink([false, false]).show_following_focus(ui, |ui| {
+                self.service_song_editor(ui, item_ref, &item);
+                ui.separator();
+                self.background_options(ui, item_ref);
+                self.item_notes(ui, item_ref);
+            });
+            return;
+        }
 
         // text items are edited right here
         if let (ItemKind::Text { .. }, ItemRef::Service(i)) = (&item.kind, item_ref) {
@@ -789,9 +1274,53 @@ impl App {
     }
 }
 
+/// How opaque the veil over a song item's picture is (0–255): the picture shows, the texts
+/// on it stay readable.
+const VEIL_ALPHA: u8 = 165;
+/// How opaque the text fields over a song item's picture are.
+const FIELD_ALPHA: u8 = 215;
+
+/// The row (part) of `song` that its slide number `slide` shows (two rows with the same code
+/// are told apart).
+pub fn slide_row(song: &Song, slide: usize) -> Option<usize> {
+    song.slide_rows().get(slide).copied()
+}
+
+/// The part of a picture with aspect ratio `picture` (width / height) that fills a rect of
+/// aspect ratio `rect` without stretching (the middle; the rest is cut off).
+pub fn cover_uv(picture: f32, rect: f32) -> egui::Rect {
+    if !(picture > 0.0 && rect > 0.0) {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    if picture > rect {
+        let w = rect / picture;
+        egui::Rect::from_min_max(egui::pos2((1.0 - w) / 2.0, 0.0), egui::pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = picture / rect;
+        egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0), egui::pos2(1.0, (1.0 + h) / 2.0))
+    }
+}
+
 #[cfg(test)]
 mod column_tests {
-    use super::{fit_columns, panel_width};
+    use super::{cover_uv, fit_columns, panel_width};
+
+    #[test]
+    fn a_picture_fills_the_rows_cut_not_stretched() {
+        // a 4:3 picture on a wide area: its middle band, full width
+        let uv = cover_uv(4.0 / 3.0, 4.0);
+        assert!(close(uv.min.x, 0.0) && close(uv.max.x, 1.0), "{uv:?}");
+        assert!(close(uv.height(), 1.0 / 3.0) && close(uv.center().y, 0.5), "{uv:?}");
+        // a wide picture on a narrow area: its middle part, full height
+        let uv = cover_uv(4.0, 1.0);
+        assert!(close(uv.min.y, 0.0) && close(uv.max.y, 1.0), "{uv:?}");
+        assert!(close(uv.width(), 0.25) && close(uv.center().x, 0.5), "{uv:?}");
+        // never outside the picture
+        for (p, r) in [(0.5, 3.0), (3.0, 0.5), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0)] {
+            let uv = cover_uv(p, r);
+            assert!(uv.min.x >= 0.0 && uv.min.y >= 0.0 && uv.max.x <= 1.0 && uv.max.y <= 1.0, "{p} {r}: {uv:?}");
+        }
+    }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01

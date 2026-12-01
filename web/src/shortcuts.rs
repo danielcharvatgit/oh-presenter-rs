@@ -70,6 +70,8 @@ pub enum Action {
     LastSlide,
     NextItem,
     PrevItem,
+    /// Go to item number N of the service (the key, then one or two digits).
+    GoToItem,
     GoLive,
     ToggleLive,
     Blank,
@@ -81,7 +83,13 @@ pub enum Action {
     Find,
     AddToService,
     RenameItem,
+    /// Opens the context menu of a service item (as a right click on it).
+    ItemMenu,
     RemoveItem,
+    /// Edit the selected cell of a song item (Service tab).
+    EditCell,
+    /// Copy the text of the selected cell of a song item (Service tab).
+    CopyCell,
     TabService,
     TabSongs,
     TabBible,
@@ -96,6 +104,7 @@ impl Action {
         Action::LastSlide,
         Action::NextItem,
         Action::PrevItem,
+        Action::GoToItem,
         Action::GoLive,
         Action::ToggleLive,
         Action::Blank,
@@ -106,7 +115,10 @@ impl Action {
         Action::Find,
         Action::AddToService,
         Action::RenameItem,
+        Action::ItemMenu,
         Action::RemoveItem,
+        Action::EditCell,
+        Action::CopyCell,
         Action::TabService,
         Action::TabSongs,
         Action::TabBible,
@@ -135,6 +147,8 @@ impl Action {
             // the program: Ctrl+↓ / Ctrl+↑ (the browser scrolls with them)
             Action::NextItem => vec![p(N)],
             Action::PrevItem => vec![s(N)],
+            // J (jump), then the item's number
+            Action::GoToItem => vec![p(J)],
             Action::GoLive => vec![p(Enter), p(G)],
             Action::ToggleLive => vec![p(L)],
             Action::Blank => vec![p(Period)],
@@ -149,7 +163,13 @@ impl Action {
             // the program: Ctrl+Enter
             Action::AddToService => vec![p(A)],
             Action::RenameItem => vec![p(F2)],
+            // as in other programs: Shift+F10 and the keyboard's Menu key ("right click")
+            Action::ItemMenu => vec![s(F10), p(Menu)],
             Action::RemoveItem => vec![p(Delete)],
+            // the program: Ctrl+E / Ctrl+Shift+C (the browser's: Ctrl+Shift+C opens its
+            // inspector); plain E and C jump to song parts
+            Action::EditCell => vec![s(E)],
+            Action::CopyCell => vec![s(C)],
             // the program: Ctrl+1 … (they switch the browser's tabs); in the order of the tabs
             Action::TabService => vec![s(Num1)],
             Action::TabSongs => vec![s(Num2)],

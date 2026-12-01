@@ -1,5 +1,5 @@
 # notes and scratch files of the development
-/plan.txt
+plan.txt
 /plan.md
 /notes.md
 /TODO.local.md
@@ -27,6 +27,7 @@
 *.sublime-workspace
 .direnv/
 .envrc
+.github
 
 # local secrets and environment
 .env

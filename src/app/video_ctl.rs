@@ -242,7 +242,7 @@ impl App {
     /// play / pause keys while a row of the service item list has it (egui would press the
     /// row with Space). Runs before the shortcuts, which would step the slides with ← →.
     pub(super) fn video_keys(&mut self, ctx: &egui::Context) {
-        if self.tab != Tab::Service || self.dialog.is_some() || self.file_dialog.is_some() || self.capture.is_some() {
+        if self.tab != Tab::Service || self.dialog.is_some() || self.file_busy() || self.capture.is_some() {
             return;
         }
         let focused = ctx.memory(|m| m.focused());

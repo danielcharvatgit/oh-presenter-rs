@@ -57,3 +57,20 @@ pub fn paths() -> Paths {
 pub fn write_atomic(_path: &std::path::Path, _bytes: &[u8], _sync: bool) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no files in the browser"))
 }
+
+/// What the shared bible import checks before reading a file (the browser's files are checked
+/// in the page instead, see `app::WEB_MAX_FILE`).
+pub const MAX_DOCUMENT: u64 = crate::app::WEB_MAX_FILE;
+
+pub fn too_big(name: &str, size: u64, max: u64) -> String {
+    crate::i18n::tf("file.too_big", &[("file", name), ("size", &crate::model::human_size(size)), ("max", &crate::model::human_size(max))])
+}
+
+pub fn check_size(path: &std::path::Path, max: u64) -> Result<u64, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > max {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Err(too_big(&name, size, max));
+    }
+    Ok(size)
+}

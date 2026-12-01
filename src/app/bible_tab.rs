@@ -1,3 +1,4 @@
+use super::keynav::Following;
 use super::{App, Dialog, FollowFocus, ItemRef};
 use crate::bible::{Bible, Bookmark, Hit};
 use crate::i18n::{current_language, t, tf};
@@ -176,6 +177,50 @@ impl App {
         })
     }
 
+    /// The whole bible as a passage (Bible tab › Add whole Bible): it opens at the chapter
+    /// browsed now (its verses), any verse of the bible is shown from the item's lists.
+    pub fn whole_bible_passage(&self) -> Option<Passage> {
+        let bible = self.bible.current.as_ref()?;
+        let lang = current_language();
+        let book = self.bible.book.min(bible.books.len().checked_sub(1)?);
+        let b = &bible.books[book];
+        let chapter = b.chapters.get(self.bible.chapter.min(b.chapters.len().checked_sub(1)?))?;
+        let verses = chapter
+            .verses
+            .iter()
+            .map(|v| PassageVerse {
+                book: bible.book_name(book, &lang),
+                chapter: chapter.number,
+                verse: v.number,
+                text: v.text.clone(),
+                book_number: b.number,
+                extra: Vec::new(),
+            })
+            .collect();
+        Some(Passage {
+            reference: t("bible.whole_bible"),
+            version: bible.meta.abbrev.clone(),
+            verses,
+            bible: bible.meta.id.clone(),
+            whole: true,
+            ..Default::default()
+        })
+    }
+
+    /// Adds the whole bible to the service (button, key, `bible action=add-whole`). Returns
+    /// the item's title.
+    pub fn add_whole_bible(&mut self) -> Result<String, String> {
+        let p = self.whole_bible_passage().ok_or(if self.bible.current.is_none() {
+            "no bible is open (list-bibles, then bible=<id>)"
+        } else {
+            "the bible has no chapter to open (its browsed book is empty)"
+        })?;
+        let kind = ItemKind::Bible(p);
+        let title = ServiceItem::new(kind.clone()).title();
+        self.add_to_service(kind);
+        Ok(title)
+    }
+
     pub(super) fn bible_show_live(&mut self) {
         if let Some(p) = self.bible_selected_passage() {
             let bible = self.bible.current.as_ref().map(|b| b.meta.id.clone()).unwrap_or_default();
@@ -198,7 +243,7 @@ impl App {
             egui::ComboBox::from_id_salt("bible_select").selected_text(current).width(260.0).show_ui(ui, |ui| {
                 for b in &self.bible.bibles {
                     let sel = self.bible.current.as_ref().map(|c| c.meta.id == b.id).unwrap_or(false);
-                    if ui.selectable_label(sel, format!("{} ({})", b.name, b.abbrev)).clicked() && !sel {
+                    if ui.selectable_label(sel, format!("{} ({})", b.name, b.abbrev)).following_focus().clicked() && !sel {
                         switch = Some(b.id.clone());
                     }
                 }
@@ -249,33 +294,39 @@ impl App {
         if let Some(bible) = &self.bible.current {
             use crate::bible::Testament;
             let f = &mut self.bible.filter;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(t("bible.filter")).on_hover_text(t("bible.filter_hint"));
-                for tm in [Testament::All, Testament::Old, Testament::New] {
-                    if ui.selectable_label(f.testament == tm, t(tm.label_key())).clicked() && f.testament != tm {
-                        f.testament = tm;
-                        // a book of the other testament is no longer offered
-                        if f.book.is_some_and(|b| !tm.contains(b)) {
-                            f.book = None;
-                        }
-                        refilter = true;
-                    }
-                }
-                let name = |n: u32| {
-                    bible.books.iter().position(|b| b.number == n).map(|i| bible.book_name(i, &lang)).unwrap_or_else(|| n.to_string())
-                };
-                let shown = f.book.map(name).unwrap_or_else(|| t("bible.all_books"));
-                egui::ComboBox::from_id_salt("filter_book").selected_text(shown).height(400.0).show_ui(ui, |ui| {
-                    if ui.selectable_label(f.book.is_none(), t("bible.all_books")).clicked() && f.book.is_some() {
-                        f.book = None;
-                        refilter = true;
-                    }
-                    for (i, b) in bible.books.iter().enumerate().filter(|(_, b)| f.testament.contains(b.number)) {
-                        if ui.selectable_label(f.book == Some(b.number), bible.book_name(i, &lang)).clicked() && f.book != Some(b.number) {
-                            f.book = Some(b.number);
+            // the word search's filters and the browsing below are told apart: each in its
+            // own frame, the filters tinted like the search
+            let tint = ui.visuals().selection.bg_fill.gamma_multiply(0.25);
+            filter_frame(ui, tint).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("🔍 {}", t("bible.filter"))).strong()).on_hover_text(t("bible.filter_hint"));
+                    for tm in [Testament::All, Testament::Old, Testament::New] {
+                        if ui.selectable_label(f.testament == tm, t(tm.label_key())).clicked() && f.testament != tm {
+                            f.testament = tm;
+                            // a book of the other testament is no longer offered
+                            if f.book.is_some_and(|b| !tm.contains(b)) {
+                                f.book = None;
+                            }
                             refilter = true;
                         }
                     }
+                    let name = |n: u32| {
+                        bible.books.iter().position(|b| b.number == n).map(|i| bible.book_name(i, &lang)).unwrap_or_else(|| n.to_string())
+                    };
+                    let shown = f.book.map(name).unwrap_or_else(|| t("bible.all_books"));
+                    egui::ComboBox::from_id_salt("filter_book").selected_text(shown).height(400.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(f.book.is_none(), t("bible.all_books")).following_focus().clicked() && f.book.is_some() {
+                            f.book = None;
+                            refilter = true;
+                        }
+                        for (i, b) in bible.books.iter().enumerate().filter(|(_, b)| f.testament.contains(b.number)) {
+                            let r = ui.selectable_label(f.book == Some(b.number), bible.book_name(i, &lang)).following_focus();
+                            if r.clicked() && f.book != Some(b.number) {
+                                f.book = Some(b.number);
+                                refilter = true;
+                            }
+                        }
+                    });
                 });
             });
         }
@@ -286,39 +337,46 @@ impl App {
         // browse by book / chapter
         let mut browse = false;
         if let Some(bible) = &self.bible.current {
-            ui.horizontal(|ui| {
-                ui.label(t("bible.browse"));
-                let book = self.bible.book.min(bible.books.len().saturating_sub(1));
-                egui::ComboBox::from_id_salt("book").selected_text(bible.book_name(book, &lang)).height(400.0).show_ui(ui, |ui| {
-                    for i in 0..bible.books.len() {
-                        if ui.selectable_label(i == book, bible.book_name(i, &lang)).clicked() {
-                            self.bible.book = i;
-                            self.bible.chapter = 0;
+            ui.add_space(2.0);
+            filter_frame(ui, egui::Color32::TRANSPARENT).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("📖 {}", t("bible.browse"))).strong()).on_hover_text(t("bible.browse_hint"));
+                    let book = self.bible.book.min(bible.books.len().saturating_sub(1));
+                    egui::ComboBox::from_id_salt("book").selected_text(bible.book_name(book, &lang)).height(400.0).show_ui(ui, |ui| {
+                        for i in 0..bible.books.len() {
+                            let r = ui.selectable_label(i == book, bible.book_name(i, &lang));
+                            super::keynav::follow_focus(&r);
+                            if r.clicked() {
+                                self.bible.book = i;
+                                self.bible.chapter = 0;
+                                browse = true;
+                            }
+                        }
+                    });
+                    if let Some(b) = bible.books.get(self.bible.book) {
+                        let chapter = self.bible.chapter.min(b.chapters.len().saturating_sub(1));
+                        egui::ComboBox::from_id_salt("chapter")
+                            .selected_text(b.chapters.get(chapter).map(|c| c.number.to_string()).unwrap_or_default())
+                            .show_ui(ui, |ui| {
+                                for (i, c) in b.chapters.iter().enumerate() {
+                                    let r = ui.selectable_label(i == chapter, c.number.to_string());
+                                    super::keynav::follow_focus(&r);
+                                    if r.clicked() {
+                                        self.bible.chapter = i;
+                                        browse = true;
+                                    }
+                                }
+                            });
+                        if ui.small_button("◀").clicked() && self.bible.chapter > 0 {
+                            self.bible.chapter -= 1;
+                            browse = true;
+                        }
+                        if ui.small_button("▶").clicked() && self.bible.chapter + 1 < b.chapters.len() {
+                            self.bible.chapter += 1;
                             browse = true;
                         }
                     }
                 });
-                if let Some(b) = bible.books.get(self.bible.book) {
-                    let chapter = self.bible.chapter.min(b.chapters.len().saturating_sub(1));
-                    egui::ComboBox::from_id_salt("chapter")
-                        .selected_text(b.chapters.get(chapter).map(|c| c.number.to_string()).unwrap_or_default())
-                        .show_ui(ui, |ui| {
-                            for (i, c) in b.chapters.iter().enumerate() {
-                                if ui.selectable_label(i == chapter, c.number.to_string()).clicked() {
-                                    self.bible.chapter = i;
-                                    browse = true;
-                                }
-                            }
-                        });
-                    if ui.small_button("◀").clicked() && self.bible.chapter > 0 {
-                        self.bible.chapter -= 1;
-                        browse = true;
-                    }
-                    if ui.small_button("▶").clicked() && self.bible.chapter + 1 < b.chapters.len() {
-                        self.bible.chapter += 1;
-                        browse = true;
-                    }
-                }
             });
         }
         if browse && let Some(bible) = &self.bible.current {
@@ -358,6 +416,14 @@ impl App {
                     self.bible.selected.iter_mut().for_each(|s| *s = false);
                 }
             });
+        });
+        ui.horizontal_wrapped(|ui| {
+            let hint = format!("{} ({})", t("bible.add_whole_hint"), sc.describe(Action::AddWholeBible));
+            if ui.button((super::plus_icon(), t("bible.add_whole"))).on_hover_text(hint).clicked()
+                && let Err(e) = self.add_whole_bible()
+            {
+                self.notify(e);
+            }
         });
         let mut enable = None;
         let mut open_book = None;
@@ -448,4 +514,9 @@ impl App {
             self.bible_show_live();
         }
     }
+}
+
+/// The frame around the Bible tab's "Search in" filters and its "Browse" row.
+fn filter_frame(ui: &egui::Ui, fill: egui::Color32) -> egui::Frame {
+    egui::Frame::group(ui.style()).fill(fill).inner_margin(egui::Margin::symmetric(8, 4))
 }
